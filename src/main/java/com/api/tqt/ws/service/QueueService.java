@@ -26,7 +26,10 @@ public class QueueService {
     static final long ADMIT_BATCH_SIZE = 5;
 
     // 1. 대기열 등록
-    public Mono<QueueResponse> registerQueue(String userId) {
+    // 대기열 ID는 추측할 수 없는 무작위 UUID(SecureRandom 기반 v4)로 서버가 발급한다
+    // 이 ID를 아는 사람만 순번 조회·토큰 수령·이탈을 할 수 있다
+    public Mono<QueueResponse> registerQueue() {
+        String userId = UUID.randomUUID().toString();
         long timestamp = Instant.now().toEpochMilli();
         return redisTemplate.opsForZSet()
                 .add(WAIT_KEY, userId, timestamp)

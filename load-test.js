@@ -20,14 +20,12 @@ export const options = {
 };
 
 export default function () {
-    // 유저마다 고유한 ID 생성 (예: user_1_1, user_2_1 ...)
-    const userId = `user_${__VU}_${__ITER}`;
-
-    // 1. 대기열 등록 (POST)
-    const regRes = http.post(`${BASE_URL}/register?userId=${userId}`);
+    // 1. 대기열 등록 (POST) - 대기열 ID는 서버가 응답으로 발급한다
+    const regRes = http.post(`${BASE_URL}/register`);
     check(regRes, {
         '등록 성공 (HTTP 200)': (r) => r.status === 200,
     });
+    const userId = regRes.status === 200 ? regRes.json('userId') : '';
 
     sleep(1); // 1초 대기
 
