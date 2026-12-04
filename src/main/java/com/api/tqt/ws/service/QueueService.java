@@ -31,6 +31,21 @@ public class QueueService {
     // 대기열 ID는 추측할 수 없는 무작위 UUID(SecureRandom 기반 v4)로 서버가 발급한다
     // 이 ID를 아는 사람만 순번 조회·토큰 수령·이탈을 할 수 있다
     public Mono<QueueResponse> registerQueue() {
+        return registerQueue(null);
+    }
+
+    // 이미 받은 대기열 ID를 함께 보내면(새로고침·재시도) 그 ID가 대기 중이거나 입장 허용된 동안에는
+    // 대기열에 다시 넣지 않고 지금 상태를 그대로 돌려준다(순번 유지, 같은 토큰)
+    // 대기열에 없는 ID(지어낸 ID, 이탈·만료된 ID)면 그 값은 쓰지 않고 새 ID를 발급한다
+    public Mono<QueueResponse> registerQueue(String existingUserId) {
+        if (existingUserId == null || existingUserId.isBlank()) {
+            return registerNew();
+        }
+        return getQueueStatus(existingUserId)
+                .flatMap(status -> "NOT_FOUND".equals(status.getStatus()) ? registerNew() : Mono.just(status));
+    }
+
+    private Mono<QueueResponse> registerNew() {
         String userId = UUID.randomUUID().toString();
         long timestamp = Instant.now().toEpochMilli();
         return redisTemplate.opsForZSet()
@@ -50,8 +65,15 @@ public class QueueService {
     }
 
     // 3. 대기열 이탈 (취소)
+    // 대기열(ZSET)에서 빼고, 이미 입장 허용된 사용자면 입장 허용 키와 진입 토큰도 지운다
+    // 무언가 지웠으면 1, 대기열에도 입장 허용에도 없던 ID면 0
     public Mono<Long> leaveQueue(String userId) {
-        return redisTemplate.opsForZSet().remove(WAIT_KEY, userId);
+        String allowKey = ALLOW_KEY_PREFIX + userId;
+        Mono<Long> revoked = redisTemplate.opsForValue().get(allowKey)
+                .flatMap(token -> redisTemplate.delete(allowKey, "token:" + token))
+                .defaultIfEmpty(0L);
+        return redisTemplate.opsForZSet().remove(WAIT_KEY, userId)
+                .zipWith(revoked, (removed, deleted) -> removed > 0 || deleted > 0 ? 1L : 0L);
     }
 
     // 4. 스케줄러: 3초마다 대기열 상위 5명을 입장 허용(토큰 발급 + 5분 TTL 입장 허용 키 저장)

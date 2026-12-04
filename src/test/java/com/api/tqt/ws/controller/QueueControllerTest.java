@@ -20,6 +20,8 @@ import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -30,18 +32,22 @@ import static org.mockito.Mockito.when;
 class QueueControllerTest {
 
     private WebTestClient client;
+    private ReactiveZSetOperations<String, String> zSetOps;
+    private ReactiveValueOperations<String, String> valueOps;
 
     @BeforeEach
     void setUp() {
         ReactiveRedisTemplate<String, String> redisTemplate = mock(ReactiveRedisTemplate.class);
-        ReactiveZSetOperations<String, String> zSetOps = mock(ReactiveZSetOperations.class);
+        zSetOps = mock(ReactiveZSetOperations.class);
         ReactiveSetOperations<String, String> setOps = mock(ReactiveSetOperations.class);
-        ReactiveValueOperations<String, String> valueOps = mock(ReactiveValueOperations.class);
+        valueOps = mock(ReactiveValueOperations.class);
         when(redisTemplate.opsForZSet()).thenReturn(zSetOps);
         when(redisTemplate.opsForSet()).thenReturn(setOps);
         when(redisTemplate.opsForValue()).thenReturn(valueOps);
         when(zSetOps.add(eq("queue:ticket:wait"), anyString(), anyDouble())).thenReturn(Mono.just(true));
         when(zSetOps.rank(eq("queue:ticket:wait"), anyString())).thenReturn(Mono.just(0L));
+        // 대기열에 없는 ID (클라이언트가 지어낸 ID)
+        when(zSetOps.rank("queue:ticket:wait", "user_42")).thenReturn(Mono.empty());
         when(setOps.isMember(anyString(), anyString())).thenReturn(Mono.just(false));
         when(valueOps.get(anyString())).thenReturn(Mono.empty());
 
@@ -76,6 +82,41 @@ class QueueControllerTest {
         String second = register();
 
         assertThat(first).isNotEqualTo(second);
+    }
+
+    @Test
+    void 대기_중인_ID로_다시_등록하면_순번을_유지하고_맨_뒤로_다시_줄을_세우지_않는다() {
+        String waitingId = UUID.randomUUID().toString();
+        when(zSetOps.rank("queue:ticket:wait", waitingId)).thenReturn(Mono.just(7L));
+
+        QueueResponse response = client.post().uri("/api/register?userId=" + waitingId)
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody(QueueResponse.class)
+                .returnResult().getResponseBody();
+
+        assertThat(response.getUserId()).isEqualTo(waitingId);
+        assertThat(response.getStatus()).isEqualTo("WAITING");
+        assertThat(response.getRank()).isEqualTo(7L);
+        // 새로고침마다 새 ID로 맨 뒤에 다시 넣지 않는다
+        verify(zSetOps, never()).add(anyString(), anyString(), anyDouble());
+    }
+
+    @Test
+    void 입장_허용된_ID로_다시_등록하면_대기열에_다시_넣지_않고_같은_토큰을_준다() {
+        String allowedId = UUID.randomUUID().toString();
+        when(valueOps.get("queue:ticket:allow:" + allowedId)).thenReturn(Mono.just("tok-1"));
+
+        QueueResponse response = client.post().uri("/api/register?userId=" + allowedId)
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody(QueueResponse.class)
+                .returnResult().getResponseBody();
+
+        assertThat(response.getUserId()).isEqualTo(allowedId);
+        assertThat(response.getStatus()).isEqualTo("ALLOWED");
+        assertThat(response.getToken()).isEqualTo("tok-1");
+        verify(zSetOps, never()).add(anyString(), anyString(), anyDouble());
     }
 
     private String register() {
