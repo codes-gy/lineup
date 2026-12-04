@@ -125,6 +125,8 @@ docker run -d --name lineup-redis -p 6379:6379 redis:7-alpine
 
 단위 테스트는 Redis를 목(Mockito)으로 바꿔서 돌기 때문에 **Redis 없이** 실행돼요. JDK 21만 있으면 돼요. 실제 Redis 통합 테스트(6개)는 `LINEUP_TEST_REDIS_PORT`를 줄 때만 돌아요([ADR 0004](docs/adr/0004-opt-in-redis-integration-test.md)).
 
+GitHub Actions(`.github/workflows/ci.yml`)가 모든 PR(쌓인 PR 포함)과 `develop` · `main` push에서 JDK 21 + Redis 7 서비스 컨테이너로 `./gradlew build`를 돌려요. 배포 job은 없어요.
+
 ```bash
 ./gradlew test                                   # 전체 48개 중 42개 실행, 통합 테스트 6개는 건너뜀
 ./gradlew test --tests '*QueueControllerTest'     # 테스트 클래스 하나만
