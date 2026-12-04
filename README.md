@@ -1,8 +1,10 @@
 # 🎟️ LineUp: 트래픽 대기열 티켓 시스템
 
-> 로컬 k6 부하 테스트에서 가상 사용자 5,000명 · 121,420건 요청을 실패 0건, 95% 응답 3.25ms로 처리했어요 (대기열 ID 발급 방식 변경 전 측정, [결과](#부하-테스트-결과-및-분석)).
+> 로컬 k6 부하 테스트에서 가상 사용자 5,000명 · 121,420건 요청을 실패 0건, 95% 응답 3.25ms로 처리했어요 (초기 코드 · 첫 측정 환경 기준. 2026-12-05 Docker k6 재측정에서도 5,000명 실패 0건, [결과](#부하-테스트-결과-및-분석)).
 
 **Spring WebFlux**와 **Reactive Redis**로 만든 비동기 대기열 + 진입 토큰 검증 시스템이에요.
+
+[ticket-rush](https://github.com/codes-gy/ticket-rush)의 대기열 원형이에요. ticket-rush의 대기열 모듈이 이 저장소의 Redis ZSET 설계를 옮겨 콘서트별 대기열 · Lua 원자 처리로 넓혔어요.
 
 <!-- TODO: 시연 GIF/스크린샷 추가 (대기 화면 index.html → 입장 완료 화면 ticket.html) -->
 
@@ -32,7 +34,10 @@
 | --- | --- | --- |
 | 클라이언트가 보낸 `userId`(예: `user_42`)를 그대로 믿어서, 남의 ID로 `/api/status`를 부르면 그 사람의 입장 토큰을 받을 수 있었어요 | 대기열 ID를 서버가 UUID v4로 발급 ([ADR 0001](docs/adr/0001-issue-queue-id-on-server.md)) | 추측한 ID로 조회하면 `NOT_FOUND` ([기록](docs/troubleshooting/guessable-user-id-token-hijack.md)) |
 | 입장 허용(Set 멤버십)에 TTL이 없고, 조회할 때마다 새 토큰을 발급해서 토큰 TTL 5분이 의미 없었어요 | 입장할 때 토큰을 한 번 발급하고 `queue:ticket:allow:{ID}`에 같은 5분 TTL로 저장 ([ADR 0002](docs/adr/0002-store-admission-with-ttl.md)) | 반복 조회해도 같은 토큰, 5분 뒤 `NOT_FOUND` · 403 ([기록](docs/troubleshooting/infinite-token-reissue.md)) |
-| 5,000명 순간 트래픽에서 응답 지연 · 실패 여부 | Non-blocking WebFlux + Redis ZSET | 실패 0건, p95 3.25ms ([부하 테스트](#부하-테스트-결과-및-분석)) |
+| 새로고침하면 새 ID로 맨 뒤에 다시 섰고, 버려진 ID가 입장 슬롯을 차지했어요. 입장 허용 뒤 이탈해도 토큰이 5분간 살아 있었어요 | 이미 받은 ID로 재등록하면 상태를 이어 주고(대기 화면은 `sessionStorage`에 보관), 이탈 때 허용 키 · 토큰도 삭제 ([ADR 0003](docs/adr/0003-resume-queue-with-issued-id.md)) | 재등록 3번에도 같은 ID · 순번 유지, 대기열에 추가 없음, 이탈 뒤 `ticket.html` 403 ([기록](docs/troubleshooting/refresh-resets-queue-position.md)) |
+| 등록 · 순번 · 토큰 발급 · 이탈을 검증하는 테스트가 없었어요 | 목 단위 테스트 + 환경변수로 켜는 실제 Redis 통합 테스트 ([ADR 0004](docs/adr/0004-opt-in-redis-integration-test.md)) | 테스트 21개 → 44개(실제 Redis 6개 포함) ([기록](docs/troubleshooting/missing-core-queue-tests.md)) |
+| 누구나 부르는 `/api/test-error`가 있었고, 500 응답에 예외 메시지(내부 주소 등)를 그대로 내보냈어요 | 엔드포인트 삭제, 500은 고정 문구 + 서버 로그 | `/api/test-error` 404, 응답에 예외 메시지 없음 ([기록](docs/troubleshooting/error-message-leak.md)) |
+| 5,000명 순간 트래픽에서 응답 지연 · 실패 여부 | Non-blocking WebFlux + Redis ZSET | 첫 측정 실패 0건, p95 3.25ms. 2026-12-05 재측정(Docker k6, 다른 환경) 실패 0건, p95 490ms ([부하 테스트](#부하-테스트-결과-및-분석)) |
 
 ## 🛠️ 기술 스택과 고른 이유
 
@@ -79,10 +84,11 @@ POST /api/register                      GET /api/status                        G
 | 단계 | 요청 | 하는 일 |
 | --- | --- | --- |
 | 1. 등록 | `POST /api/register` | 서버가 추측할 수 없는 대기열 ID(UUID v4)를 발급하고 `queue:ticket:wait`(ZSET)에 넣어요. 응답의 `userId`가 이 ID예요. 클라이언트가 ID를 정할 수 없어요. |
+| 1-1. 재등록 | `POST /api/register?userId={발급 ID}` | 그 ID가 대기 중이면 지금 순번을, 입장 허용됐으면 같은 토큰을 돌려주고 대기열에 다시 넣지 않아요. 대기열에 없는 ID면 무시하고 새 ID를 발급해요. 대기 화면은 새로고침 때 이렇게 불러요. |
 | 2. 입장 허용 | 스케줄러 (3초마다) | 대기열 앞 5명을 꺼내 진입 토큰을 **한 번** 발급하고, `token:{UUID}`와 `queue:ticket:allow:{ID}`를 같은 5분 TTL로 저장해요. |
 | 3. 순번 조회 | `GET /api/status?userId={발급 ID}` | 입장 허용 키가 있으면 `ALLOWED`와 **같은 토큰**을, 없으면 대기 순번(`WAITING`)이나 `NOT_FOUND`를 돌려줘요. 5분이 지나면 다시 줄을 서야 해요. |
 | 4. 진입 | `GET /ticket.html?token=...` | `ValidationFilter`가 `token:{UUID}` 키가 있는지만 확인해요. 없으면 401(토큰 없음)/403(만료·위조) 화면으로 303 리다이렉트해요. |
-| 이탈 | `POST /api/leave?userId={발급 ID}` | 대기열(ZSET)에서 빠져요. |
+| 이탈 | `POST /api/leave?userId={발급 ID}` | 대기열(ZSET)에서 빠지고, 이미 입장 허용됐으면 허용 키와 진입 토큰도 지워요. |
 
 
 ## ▶️ 실행 방법
@@ -117,16 +123,23 @@ docker run -d --name lineup-redis -p 6379:6379 redis:7-alpine
 
 ## ✅ 테스트 실행 방법
 
-단위 테스트는 Redis를 목(Mockito)으로 바꿔서 돌기 때문에 **Redis 없이** 실행돼요. JDK 21만 있으면 돼요.
+단위 테스트는 Redis를 목(Mockito)으로 바꿔서 돌기 때문에 **Redis 없이** 실행돼요. JDK 21만 있으면 돼요. 실제 Redis 통합 테스트(6개)는 `LINEUP_TEST_REDIS_PORT`를 줄 때만 돌아요([ADR 0004](docs/adr/0004-opt-in-redis-integration-test.md)).
 
 ```bash
-./gradlew test                                   # 전체 (21개)
+./gradlew test                                   # 전체 44개 중 38개 실행, 통합 테스트 6개는 건너뜀
 ./gradlew test --tests '*QueueControllerTest'     # 테스트 클래스 하나만
+
+# 실제 Redis 통합 테스트까지 (테스트가 이 Redis를 FLUSHDB해요)
+docker run -d --name lineup-test-redis -p 6390:6379 redis:7-alpine
+LINEUP_TEST_REDIS_PORT=6390 ./gradlew test --rerun   # 44개 전부
 ```
 
 | 테스트 | 확인하는 것 |
 | --- | --- |
-| `QueueControllerTest` | 등록하면 클라이언트가 보낸 `userId`가 아니라 서버가 발급한 UUID v4를 돌려주는지 |
+| `QueueControllerTest` | 등록하면 클라이언트가 지어낸 `userId`가 아니라 서버가 발급한 UUID v4를 돌려주는지, 발급 ID로 재등록하면 순번 · 토큰을 이어 주는지, `/api/test-error`가 없는지 |
+| `QueueServiceQueueTest` | 등록 · 재등록 · 순번 조회(`WAITING`/`NOT_FOUND`/`ALLOWED`) · 토큰 발급(5분 TTL) · 이탈 (목) |
+| `QueueServiceRedisIntegrationTest` | 실제 Redis에서 등록 순서대로 순번, 재등록 시 인원 유지, 허용 키 · 토큰 TTL, 한 틱 5명, 이탈 시 토큰 삭제 |
+| `GlobalExceptionHandlerTest` | 500 응답에 예외 메시지를 넣지 않는지, 브라우저 요청은 500 화면으로 보내는지 |
 | `QueueServiceAdmissionTest` | 입장 허용이 5분 TTL 키로 저장되는지, 반복 조회해도 같은 토큰인지, 만료 후 `NOT_FOUND`인지 |
 | `QueueServiceMetricsTest` | 입장 스케줄러 · 대기 인원 측정이 지표를 올바르게 남기는지 |
 | `ValidationFilterTest` | 토큰 없음 401 / 만료·위조 403 / 유효 토큰 통과 |
@@ -202,7 +215,7 @@ docker run --rm -v "$PWD/monitoring":/w --entrypoint promtool prom/prometheus ch
 ## 부하 테스트 결과 및 분석
 대규모 순간 트래픽 환경에서의 시스템 처리 한계 및 안정성을 검증하기 위해 Grafana k6를 활용해 부하 테스트를 실시했습니다.
 
-> 아래 결과는 대기열 ID를 서버가 발급하도록 바꾸기 **전** 코드(커밋 `57ec8d7`, `a8c4094` 시점)로 측정한 값이에요. 지금 `load-test.js`는 등록 응답의 `userId`를 받아 순번 조회에 쓰도록 바뀌었어요. 바뀐 코드로 같은 조건(로컬, 300 · 1,000 · 3,000 · 5,000명) 재측정은 아직 안 했어요(미측정).
+> 결과가 두 벌이에요. **2) 첫 측정**은 대기열 ID를 서버가 발급하도록 바꾸기 **전** 코드(커밋 `57ec8d7`, `a8c4094` 시점)를 로컬에서 잰 값이고, **3) 재측정**은 지금 코드를 2026-12-05에 Docker k6로 다시 잰 값이에요. 실행 환경이 달라서 두 표의 수치를 직접 비교할 수 없어요. 코드 변경의 영향은 3)의 같은 환경 수정 전/후 비교로 보세요.
 
 ### 1) 테스트 환경 및 시나리오
 - **테스트 도구**: Grafana k6 (`load-test.js`)
@@ -213,7 +226,7 @@ docker run --rm -v "$PWD/monitoring":/w --entrypoint promtool prom/prometheus ch
     - 요청 실패율 (`http_req_failed`): 1.0% 미만
     - 95% 응답 시간 (`http_req_duration p(95)`): 200ms 미만
 
-### 2) 부하 테스트 결과 요약
+### 2) 첫 측정 결과 요약 (초기 코드)
 
 | 최고 인원 | 총 요청 수 | 초당 요청 | 평균 응답 | 95% 응답 | 최대 응답 | 실패율 | 달성 여부 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
@@ -229,7 +242,7 @@ docker run --rm -v "$PWD/monitoring":/w --entrypoint promtool prom/prometheus ch
 
 <details>
 <summary>
-    <b>k6 로그 접기/펼치기 (최고 인원 5,000명)</b>
+    <b>첫 측정 k6 로그 접기/펼치기 (최고 인원 5,000명)</b>
 </summary>
 
 ```text
@@ -269,12 +282,48 @@ docker run --rm -v "$PWD/monitoring":/w --entrypoint promtool prom/prometheus ch
 ```
 </details>
 
+### 3) 재측정 (2026-12-05, 지금 코드)
+
+같은 시나리오(`load-test.js`, 50초, 최고 인원 300 · 1,000 · 3,000 · 5,000명, 실행마다 `FLUSHALL`)를 아래 환경에서 다시 돌렸어요.
+
+- 환경: Windows 11 PC, AMD Ryzen 5 7600(6코어 12스레드), RAM 64GB. 앱은 호스트에서 `java -jar`(JDK 21, 기본 JVM 옵션), Redis는 Docker `redis:7-alpine`, k6는 Docker `grafana/k6:1.0.0`이 `host.docker.internal`로 앱을 불렀어요(Docker Desktop 29.8.0, 12 CPU).
+- 같은 PC에서 **다른 Docker 작업(빌드 · 테스트 컨테이너)이 함께 돌고 있었어요**. 마지막 실행 직후 `docker stats`로 보니 그 컨테이너들이 CPU를 합쳐 약 460% 쓰고 있었어요. 그래서 수치가 실행마다 크게 흔들려요. 같은 조건으로 5,000명을 두 번 돌렸을 때 p95가 490ms와 886ms였어요.
+- k6가 Docker VM 안에서 호스트로 가는 네트워크를 거치고, 위 부하가 겹쳐서 첫 측정(로컬 k6 → 로컬 앱)보다 p95가 약 16~150배 커요. 첫 측정 값과 비교하지 마세요.
+
+**지금 코드 (`improve/phase2`)**
+
+| 최고 인원 | 총 요청 수 | 초당 요청 | 평균 응답 | 95% 응답 | 최대 응답 | 실패율 | 달성 여부 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| 300 VUs | 7,208건 | 139.3 | 10.83 ms | **38.71 ms** | 189.90 ms | **0.00%** | PASS |
+| 1,000 VUs | 23,104건 | 448.0 | 50.08 ms | **142.65 ms** | 472.65 ms | **0.00%** | PASS |
+| 3,000 VUs | 70,504건 | 1,363.2 | 36.23 ms | **103.51 ms** | 278.84 ms | **0.00%** | PASS |
+| 5,000 VUs | 106,540건 | 2,062.4 | 145.72 ms | **490.07 ms** | 1,196.58 ms | **0.00%** | FAIL (p95 ≥ 200ms) |
+| 5,000 VUs (다시 실행) | 92,656건 | 1,783.8 | 309.29 ms | **885.61 ms** | 1,900.25 ms | **0.00%** | FAIL (p95 ≥ 200ms) |
+
+**같은 환경 · 같은 날 수정 전 코드 (커밋 `83fac5a`, 1차 PR 끝)**
+
+| 최고 인원 | 총 요청 수 | 초당 요청 | 평균 응답 | 95% 응답 | 최대 응답 | 실패율 | 달성 여부 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| 300 VUs | 7,156건 | 138.7 | 17.73 ms | **57.94 ms** | 208.79 ms | **0.00%** | PASS |
+| 1,000 VUs | 23,560건 | 456.2 | 33.25 ms | **90.40 ms** | 331.96 ms | **0.00%** | PASS |
+| 3,000 VUs | 67,570건 | 1,308.1 | 82.33 ms | **265.12 ms** | 605.39 ms | **0.00%** | FAIL (p95 ≥ 200ms) |
+| 5,000 VUs | 96,520건 | 1,861.6 | 264.52 ms | **798.38 ms** | 1,844.72 ms | **0.05%** (44건) | FAIL (p95 ≥ 200ms) |
+
+정리
+
+* 두 코드 모두 이 환경에서 5,000명 실행은 p95 200ms 목표를 넘었어요. 수정 전 · 후 차이는 실행마다 흔들리는 폭(5,000명 두 번에 490ms ↔ 886ms) 안이라, 이번 변경(재등록 · 이탈 · 에러 처리)이 성능을 바꿨다고 말할 수 없어요. `load-test.js`는 재등록 파라미터를 보내지 않아서 등록 경로가 하는 Redis 명령은 수정 전과 같아요.
+* 실패는 수정 전 5,000명 한 번에서만 44건(0.05%) 났고, 지금 코드는 다섯 번 모두 0건이었어요.
+* 첫 측정의 "5,000명 p95 3.25ms"는 이 환경에서는 재현되지 않았어요. 다른 작업이 없는 PC에서, k6를 호스트에서 직접 돌려 다시 재야 비교할 수 있어요(미측정).
+
+
 ## 알려진 한계와 다음 계획
 
 - **사용자 인증이 없어요.** 대기열 ID가 곧 비밀값(bearer) 역할이라, ID나 진입 토큰을 넘겨받은 사람은 그대로 쓸 수 있어요. 둘 다 URL 쿼리 파라미터로 오가서 접근 로그 · 브라우저 기록에 남을 수 있어요. 실제 서비스라면 로그인 세션에 대기열을 묶어야 해요.
 - **진입 토큰은 1회용이 아니에요.** 5분 안에는 `ticket.html`을 몇 번이든 열 수 있어요.
-- `POST /api/leave`는 대기열(ZSET)에서만 빼고, 이미 입장 허용된 키는 지우지 않아요(5분 뒤 만료).
+- 새로고침 때 순번을 이어 주는 ID는 탭의 `sessionStorage`에만 있어요. 다른 탭 · 브라우저에서 열면 새 ID로 맨 뒤에 서요.
+- 등록 점수가 밀리초 단위라 같은 밀리초에 등록한 사람끼리는 등록 순서가 아니라 ID 문자열 순서로 순번이 정해져요(ZSET 동점 처리). 엄밀한 선착순이 필요하면 `INCR` 순번을 점수로 쓰는 식으로 바꿔야 해요.
+- 입장 처리(`ZPOPMIN` 다음 허용 키 저장) 사이의 짧은 틈에 재등록하면 새 ID가 발급될 수 있어요(이전 ID는 그대로 입장 허용).
 - 입장 처리는 토큰 키와 입장 허용 키를 따로 저장해요(원자적이지 않음). 두 번째 저장이 실패하면 그 사용자는 대기열에서 빠진 채 `NOT_FOUND`가 돼요.
 - 예전 버전이 남긴 TTL 없는 Set `queue:ticket:allow`는 더 이상 읽지 않아요. 이미 배포된 Redis라면 한 번 지워 주세요(`DEL queue:ticket:allow`).
 - 입장 스케줄러는 인스턴스마다 돌아서 여러 대로 늘리면 입장 속도가 배로 늘어요(`LineUpAdmissionRateTooHigh` 알림으로 감지만 함). 분산 락이나 리더 선출이 필요해요.
-- 대기열 ID 발급 방식을 바꾼 뒤 부하 테스트 재측정은 아직 안 했어요(미측정).
+- 부하 테스트 재측정은 다른 작업이 CPU를 쓰는 PC에서 Docker k6로 해서 수치가 흔들려요. 조용한 환경에서 첫 측정과 같은 방식(호스트 k6)으로 다시 재는 건 미측정이에요.
