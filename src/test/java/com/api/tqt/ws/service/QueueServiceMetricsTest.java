@@ -5,7 +5,7 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.core.ReactiveRedisTemplate;
-import org.springframework.data.redis.core.ReactiveSetOperations;
+import org.springframework.data.redis.core.ReactiveValueOperations;
 import org.springframework.data.redis.core.ReactiveZSetOperations;
 import org.springframework.data.redis.core.ZSetOperations.TypedTuple;
 import org.springframework.data.redis.RedisConnectionFailureException;
@@ -13,12 +13,14 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
+import java.time.Duration;
+
 import static com.api.tqt.ws.service.QueueService.ADMIT_BATCH_SIZE;
-import static com.api.tqt.ws.service.QueueService.ALLOW_KEY;
 import static com.api.tqt.ws.service.QueueService.WAIT_KEY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -29,7 +31,7 @@ import static org.mockito.Mockito.when;
 class QueueServiceMetricsTest {
 
     private ReactiveZSetOperations<String, String> zSetOps;
-    private ReactiveSetOperations<String, String> setOps;
+    private ReactiveValueOperations<String, String> valueOps;
     private SimpleMeterRegistry registry;
     private QueueService queueService;
 
@@ -37,10 +39,10 @@ class QueueServiceMetricsTest {
     void setUp() {
         ReactiveRedisTemplate<String, String> redisTemplate = mock(ReactiveRedisTemplate.class);
         zSetOps = mock(ReactiveZSetOperations.class);
-        setOps = mock(ReactiveSetOperations.class);
+        valueOps = mock(ReactiveValueOperations.class);
         when(redisTemplate.opsForZSet()).thenReturn(zSetOps);
-        when(redisTemplate.opsForSet()).thenReturn(setOps);
-        when(setOps.add(eq(ALLOW_KEY), any())).thenReturn(Mono.just(1L));
+        when(redisTemplate.opsForValue()).thenReturn(valueOps);
+        when(valueOps.set(anyString(), anyString(), any(Duration.class))).thenReturn(Mono.just(true));
 
         registry = new SimpleMeterRegistry();
         queueService = new QueueService(redisTemplate, new QueueMetrics(registry));
@@ -88,7 +90,8 @@ class QueueServiceMetricsTest {
     @Test
     void 입장_허용_저장이_실패하면_마지막_성공_시각은_갱신되지_않는다() {
         when(zSetOps.popMin(WAIT_KEY, ADMIT_BATCH_SIZE)).thenReturn(Flux.just(TypedTuple.of("user-1", 1.0)));
-        when(setOps.add(eq(ALLOW_KEY), any())).thenReturn(Mono.error(new RedisConnectionFailureException("연결 실패")));
+        when(valueOps.set(startsWith("queue:ticket:allow:"), anyString(), any(Duration.class)))
+                .thenReturn(Mono.error(new RedisConnectionFailureException("연결 실패")));
 
         StepVerifier.create(queueService.admitUsers())
                 .verifyError(RedisConnectionFailureException.class);

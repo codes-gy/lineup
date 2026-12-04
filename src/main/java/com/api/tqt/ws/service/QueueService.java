@@ -22,7 +22,9 @@ public class QueueService {
     private final QueueMetrics queueMetrics;
 
     static final String WAIT_KEY = "queue:ticket:wait";
-    static final String ALLOW_KEY = "queue:ticket:allow";
+    // 입장 허용 키: queue:ticket:allow:{userId} = 진입 토큰. TTL이 지나면 입장 허용도 끝난다
+    static final String ALLOW_KEY_PREFIX = "queue:ticket:allow:";
+    static final Duration ENTRY_TTL = Duration.ofMinutes(5);
     static final long ADMIT_BATCH_SIZE = 5;
 
     // 1. 대기열 등록
@@ -38,18 +40,13 @@ public class QueueService {
 
     // 2. 대기 순번 조회
     public Mono<QueueResponse> getQueueStatus(String userId) {
-        // 이미 승인(입장)된 유저인지 확인
-        return redisTemplate.opsForSet().isMember(ALLOW_KEY, userId)
-                .flatMap(isAllowed -> {
-                    if (isAllowed) {
-                        return generateToken(userId)
-                                .map(token -> new QueueResponse(userId, 0L, "ALLOWED", token));
-                    }
-                    // 대기열 순번 조회 (0부터 시작)
-                    return redisTemplate.opsForZSet().rank(WAIT_KEY, userId)
-                            .map(rank -> new QueueResponse(userId, rank, "WAITING", null))
-                            .defaultIfEmpty(new QueueResponse(userId, -1L, "NOT_FOUND", null));
-                });
+        // 이미 승인(입장)된 유저면 입장 허용 때 발급한 토큰을 그대로 돌려준다 (조회할 때마다 새로 발급하지 않음)
+        return redisTemplate.opsForValue().get(ALLOW_KEY_PREFIX + userId)
+                .map(token -> new QueueResponse(userId, 0L, "ALLOWED", token))
+                // 대기열 순번 조회 (0부터 시작)
+                .switchIfEmpty(Mono.defer(() -> redisTemplate.opsForZSet().rank(WAIT_KEY, userId)
+                        .map(rank -> new QueueResponse(userId, rank, "WAITING", null))
+                        .defaultIfEmpty(new QueueResponse(userId, -1L, "NOT_FOUND", null))));
     }
 
     // 3. 대기열 이탈 (취소)
@@ -57,24 +54,21 @@ public class QueueService {
         return redisTemplate.opsForZSet().remove(WAIT_KEY, userId);
     }
 
-    // 4. 스케줄러: 3초마다 대기열 상위 5명을 입장 허용(ALLOW_KEY로 이동)
+    // 4. 스케줄러: 3초마다 대기열 상위 5명을 입장 허용(토큰 발급 + 5분 TTL 입장 허용 키 저장)
     @Scheduled(fixedRate = 3000)
     public void allowUsers() {
         // 스케줄러 스레드를 막지 않도록 구독만 하고 바로 반환한다
         admitUsers().subscribe(
                 null,
-                error -> log.error("[스케줄러] 입장 처리 실패 - waitKey={}, allowKey={}, batchSize={}",
-                        WAIT_KEY, ALLOW_KEY, ADMIT_BATCH_SIZE, error));
+                error -> log.error("[스케줄러] 입장 처리 실패 - waitKey={}, allowKeyPrefix={}, batchSize={}",
+                        WAIT_KEY, ALLOW_KEY_PREFIX, ADMIT_BATCH_SIZE, error));
     }
 
     // 한 틱: 상위 N명을 입장 허용하고 입장 수를 기록한다
     // 오류 없이 끝났을 때만 마지막 성공 시각을 갱신한다
     Mono<Long> admitUsers() {
         return redisTemplate.opsForZSet().popMin(WAIT_KEY, ADMIT_BATCH_SIZE)
-                .flatMap(tuple -> {
-                    String userId = tuple.getValue();
-                    return redisTemplate.opsForSet().add(ALLOW_KEY, userId);
-                })
+                .flatMap(tuple -> admit(tuple.getValue()))
                 .count()
                 .doOnNext(admitted -> {
                     queueMetrics.recordAdmitted(admitted);
@@ -98,11 +92,18 @@ public class QueueService {
                 .doOnNext(queueMetrics::updateWaiting);
     }
 
+    // 입장 허용: 토큰을 한 번만 발급하고, 같은 TTL로 입장 허용 키에 저장한다
+    // 토큰을 먼저 저장해서, 입장 허용 키가 보이면 그 토큰은 이미 유효하다
+    private Mono<Boolean> admit(String userId) {
+        return generateToken(userId)
+                .flatMap(token -> redisTemplate.opsForValue().set(ALLOW_KEY_PREFIX + userId, token, ENTRY_TTL));
+    }
+
     // 승인 처리 시 토큰 생성 및 저장
     public Mono<String> generateToken(String userId) {
         String token = UUID.randomUUID().toString();
         return redisTemplate.opsForValue()
-                .set("token:" + token, userId, Duration.ofMinutes(5))
+                .set("token:" + token, userId, ENTRY_TTL)
                 .thenReturn(token);
     }
 }
