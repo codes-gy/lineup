@@ -49,8 +49,25 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # 빌드 캐시에서 test 결과를 꺼내 쓰면 LINEUP_TEST_REDIS_PORT 같은 환경변수 변화가 반영되지 않아서 끄고 돌려요
       - name: Build & Test
-        run: ./gradlew build
+        run: ./gradlew build --no-build-cache
+
+      - name: Test summary
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import glob, re
+          total = skipped = failed = 0
+          for path in glob.glob('build/test-results/test/*.xml'):
+              head = open(path, encoding='utf-8').read(4000)
+              m = re.search(r'tests="(\d+)" skipped="(\d+)" failures="(\d+)" errors="(\d+)"', head)
+              if m:
+                  t, s, f, e = map(int, m.groups())
+                  total += t; skipped += s; failed += f + e
+          print(f"테스트 {total}개 · 건너뜀 {skipped}개 · 실패 {failed}개")
+          PY
+          cat "$GITHUB_STEP_SUMMARY"
 
       - name: Upload test reports
         if: failure()
