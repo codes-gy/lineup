@@ -1,0 +1,60 @@
+name: CI
+
+# 쌓인 PR(base가 improve/* 같은 다른 PR 브랜치)에서도 돌도록 pull_request는 브랜치를 제한하지 않아요.
+# push는 기본 브랜치(develop)와 main만. 배포 job은 없어요(PR에서 배포가 돌면 안 돼요).
+on:
+  pull_request:
+  push:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build & Test
+    runs-on: ubuntu-latest
+
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      REDIS_HOST: localhost
+      REDIS_PORT: 6379
+      # 실제 Redis 통합 테스트(QueueServiceRedisIntegrationTest)를 켜요. 이 Redis는 테스트가 FLUSHDB해요.
+      LINEUP_TEST_REDIS_PORT: 6379
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build & Test
+        run: ./gradlew build
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: build/reports/tests/test
