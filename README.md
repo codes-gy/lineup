@@ -126,20 +126,20 @@ docker run -d --name lineup-redis -p 6379:6379 redis:7-alpine
 단위 테스트는 Redis를 목(Mockito)으로 바꿔서 돌기 때문에 **Redis 없이** 실행돼요. JDK 21만 있으면 돼요. 실제 Redis 통합 테스트(6개)는 `LINEUP_TEST_REDIS_PORT`를 줄 때만 돌아요([ADR 0004](docs/adr/0004-opt-in-redis-integration-test.md)).
 
 ```bash
-./gradlew test                                   # 전체 44개 중 38개 실행, 통합 테스트 6개는 건너뜀
+./gradlew test                                   # 전체 48개 중 42개 실행, 통합 테스트 6개는 건너뜀
 ./gradlew test --tests '*QueueControllerTest'     # 테스트 클래스 하나만
 
 # 실제 Redis 통합 테스트까지 (테스트가 이 Redis를 FLUSHDB해요)
 docker run -d --name lineup-test-redis -p 6390:6379 redis:7-alpine
-LINEUP_TEST_REDIS_PORT=6390 ./gradlew test --rerun   # 44개 전부
+LINEUP_TEST_REDIS_PORT=6390 ./gradlew test --rerun   # 48개 전부
 ```
 
 | 테스트 | 확인하는 것 |
 | --- | --- |
-| `QueueControllerTest` | 등록하면 클라이언트가 지어낸 `userId`가 아니라 서버가 발급한 UUID v4를 돌려주는지, 발급 ID로 재등록하면 순번 · 토큰을 이어 주는지, `/api/test-error`가 없는지 |
+| `QueueControllerTest` | 등록하면 클라이언트가 지어낸 `userId`가 아니라 서버가 발급한 UUID v4를 돌려주는지, 발급 ID로 재등록하면 순번 · 토큰을 이어 주는지, `/api/test-error`가 없는지, `userId` 없는 요청이 400인지 |
 | `QueueServiceQueueTest` | 등록 · 재등록 · 순번 조회(`WAITING`/`NOT_FOUND`/`ALLOWED`) · 토큰 발급(5분 TTL) · 이탈 (목) |
 | `QueueServiceRedisIntegrationTest` | 실제 Redis에서 등록 순서대로 순번, 재등록 시 인원 유지, 허용 키 · 토큰 TTL, 한 틱 5명, 이탈 시 토큰 삭제 |
-| `GlobalExceptionHandlerTest` | 500 응답에 예외 메시지를 넣지 않는지, 브라우저 요청은 500 화면으로 보내는지 |
+| `GlobalExceptionHandlerTest` | 500 응답에 예외 메시지를 넣지 않는지, 브라우저 요청은 500 화면으로 보내는지, 400 · 405 같은 클라이언트 오류를 500으로 바꾸지 않는지 |
 | `QueueServiceAdmissionTest` | 입장 허용이 5분 TTL 키로 저장되는지, 반복 조회해도 같은 토큰인지, 만료 후 `NOT_FOUND`인지 |
 | `QueueServiceMetricsTest` | 입장 스케줄러 · 대기 인원 측정이 지표를 올바르게 남기는지 |
 | `ValidationFilterTest` | 토큰 없음 401 / 만료·위조 403 / 유효 토큰 통과 |

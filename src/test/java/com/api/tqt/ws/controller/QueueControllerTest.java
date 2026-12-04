@@ -1,6 +1,7 @@
 package com.api.tqt.ws.controller;
 
 import com.api.tqt.ws.dto.QueueResponse;
+import com.api.tqt.ws.error.GlobalExceptionHandler;
 import com.api.tqt.ws.metrics.QueueMetrics;
 import com.api.tqt.ws.service.QueueService;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -52,7 +53,9 @@ class QueueControllerTest {
         when(valueOps.get(anyString())).thenReturn(Mono.empty());
 
         QueueService service = new QueueService(redisTemplate, new QueueMetrics(new SimpleMeterRegistry()));
-        client = WebTestClient.bindToController(new QueueController(service)).build();
+        client = WebTestClient.bindToController(new QueueController(service))
+                .controllerAdvice(new GlobalExceptionHandler())
+                .build();
     }
 
     @Test
@@ -124,6 +127,16 @@ class QueueControllerTest {
         client.get().uri("/api/test-error")
                 .exchange()
                 .expectStatus().isNotFound();
+    }
+
+    @Test
+    void userId_없이_순번_조회나_이탈을_부르면_500이_아니라_400을_준다() {
+        client.get().uri("/api/status")
+                .exchange()
+                .expectStatus().isBadRequest();
+        client.post().uri("/api/leave")
+                .exchange()
+                .expectStatus().isBadRequest();
     }
 
     private String register() {

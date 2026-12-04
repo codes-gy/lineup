@@ -30,3 +30,17 @@
 | `curl -H 'Accept: application/json' /api/test-error` (실제 실행) | 확인 안 함(코드상 500 + 예외 메시지) | `{"error":"요청하신 리소스를 찾을 수 없습니다."}` 404 |
 
 측정 방법: `./gradlew test` (JDK 21). 실제 실행은 2026-12-05 로컬 Docker Redis(`redis:7-alpine`) + `java -jar build/libs/ws-0.0.1-SNAPSHOT.jar`(JDK 21)에서 curl로 확인했어요.
+
+## 추가: 클라이언트 오류(400 · 405)까지 500으로 바뀌던 문제 (4차 리뷰)
+
+- 문제: `handleNotFoundException`이 404가 아닌 `ResponseStatusException`을 모두 `handleException`으로 넘겨서, `userId` 없이 `/api/status` · `/api/leave`를 부르는 요청(WebFlux `ServerWebInputException`, 400)이나 `GET /api/leave`(405)가 500이 됐어요. 이 PR에서 `handleException`에 `log.error`를 넣어서 클라이언트 실수마다 스택 트레이스가 ERROR로 남고, 5xx 비율 알림(`monitoring/prometheus-alerts.yml`)도 클라이언트 실수로 울릴 수 있었어요. 400 → 500 변환 자체는 기본 브랜치부터 있던 동작이에요.
+- 조치: 4xx `ResponseStatusException`은 그 상태 코드 그대로 `{"error":"잘못된 요청입니다."}`로 돌려주고 DEBUG로만 남겨요. 5xx는 전처럼 500 고정 문구 + `log.error`예요.
+- 테스트: `GlobalExceptionHandlerTest` 3개(400 · 405 · 5xx 유지), `QueueControllerTest.userId_없이_순번_조회나_이탈을_부르면_500이_아니라_400을_준다`. 수정 전 3개 실패(400 · 405 단위 2개, 컨트롤러 1개), 5xx 유지 테스트는 수정 전에도 통과.
+
+| 지표 | 수정 전 | 수정 후 |
+| --- | --- | --- |
+| `curl -H 'Accept: application/json' /api/status` (userId 없음) | `{"error":"서버 내부 오류가 발생했습니다."}` 500 | `{"error":"잘못된 요청입니다."}` 400 |
+| `curl -H 'Accept: application/json' -X GET /api/leave` | 500 | 405 |
+| 위 요청에 대한 서버 ERROR 로그 | 요청마다 남음 | 없음 |
+
+측정 방법: 2026-12-05 로컬 Docker Redis(`redis:7-alpine`) + `java -jar`(JDK 21)로 수정 전 · 후 jar를 각각 띄우고 curl. `Accept` 헤더가 없거나 `*/*`이면 수정 전에는 `/error/500.html`로 303 리다이렉트됐어요.

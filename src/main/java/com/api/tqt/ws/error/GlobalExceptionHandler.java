@@ -27,6 +27,14 @@ public class GlobalExceptionHandler  {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .body(Map.of("error", "요청하신 리소스를 찾을 수 없습니다."));
         }
+        if (e.getStatusCode().is4xxClientError()) {
+            // 필수 파라미터 누락(400) · 허용되지 않은 메서드(405) 같은 클라이언트 오류는 그 상태 코드 그대로 돌려준다
+            // 500으로 바꾸면 5xx 지표 · 알림이 클라이언트 실수로 울리고, 서버 로그에 스택 트레이스가 쌓인다
+            log.debug("[오류] 클라이언트 요청 오류 {} - {} {}", e.getStatusCode().value(),
+                    exchange.getRequest().getMethod(), exchange.getRequest().getPath());
+            return ResponseEntity.status(e.getStatusCode())
+                    .body(Map.of("error", "잘못된 요청입니다."));
+        }
         return handleException(e, exchange);
     }
 

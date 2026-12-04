@@ -7,6 +7,8 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.server.ServerWebInputException;
 
 import java.util.Map;
 
@@ -40,5 +42,41 @@ class GlobalExceptionHandlerTest {
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SEE_OTHER);
         assertThat(response.getHeaders().getLocation()).hasToString("/error/500.html");
+    }
+
+    @Test
+    void 필수_파라미터가_빠진_요청은_500이_아니라_400으로_응답한다() {
+        // /api/status, /api/leave에 userId가 없으면 WebFlux가 ServerWebInputException(400)을 던진다
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/api/status").accept(MediaType.APPLICATION_JSON));
+
+        ResponseEntity<?> response = handler.handleNotFoundException(
+                new ServerWebInputException("Required query parameter 'userId' is not present."), exchange);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(response.getBody()).isEqualTo(Map.of("error", "잘못된 요청입니다."));
+    }
+
+    @Test
+    void 허용되지_않은_메서드는_405_상태를_그대로_돌려준다() {
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/api/leave").accept(MediaType.APPLICATION_JSON));
+
+        ResponseEntity<?> response = handler.handleNotFoundException(
+                new ResponseStatusException(HttpStatus.METHOD_NOT_ALLOWED), exchange);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.METHOD_NOT_ALLOWED);
+    }
+
+    @Test
+    void 서버_쪽_ResponseStatusException은_계속_500_고정_문구로_응답한다() {
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/api/status").accept(MediaType.APPLICATION_JSON));
+
+        ResponseEntity<?> response = handler.handleNotFoundException(
+                new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "redis-internal.local down"), exchange);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
+        assertThat(response.getBody()).isEqualTo(Map.of("error", "서버 내부 오류가 발생했습니다."));
     }
 }
