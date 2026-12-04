@@ -1,5 +1,6 @@
 package com.api.tqt.ws.error;
 
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -12,6 +13,7 @@ import java.net.URI;
 import java.util.List;
 import java.util.Map;
 
+@Slf4j
 @RestControllerAdvice
 public class GlobalExceptionHandler  {
 
@@ -30,15 +32,16 @@ public class GlobalExceptionHandler  {
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<?> handleException(Exception e, ServerWebExchange exchange) {
+        // 원인은 서버 로그에만 남기고, 응답에는 예외 메시지(Redis 주소 등 내부 정보)를 내보내지 않는다
+        log.error("[오류] 처리되지 않은 예외 - {} {}", exchange.getRequest().getMethod(), exchange.getRequest().getPath(), e);
         if (isHtmlRequest(exchange)) {
             // 브라우저 요청이면 /error/500.html로 이동
             return redirect("/error/500.html");
         }
 
-        // REST API(JSON) 요청이면 기존처럼 JSON 반환
-        String message = (e.getMessage() != null) ? e.getMessage() : "서버 내부 오류가 발생했습니다.";
+        // REST API(JSON) 요청이면 고정 문구를 JSON으로 반환
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(Map.of("error", message));
+                .body(Map.of("error", "서버 내부 오류가 발생했습니다."));
     }
 
     private boolean isHtmlRequest(ServerWebExchange exchange) {

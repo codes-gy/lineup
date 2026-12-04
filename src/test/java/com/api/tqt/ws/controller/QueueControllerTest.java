@@ -119,6 +119,13 @@ class QueueControllerTest {
         verify(zSetOps, never()).add(anyString(), anyString(), anyDouble());
     }
 
+    @Test
+    void 에러_테스트_엔드포인트는_운영_코드에_없다() {
+        client.get().uri("/api/test-error")
+                .exchange()
+                .expectStatus().isNotFound();
+    }
+
     private String register() {
         return client.post().uri("/api/register")
                 .exchange()
