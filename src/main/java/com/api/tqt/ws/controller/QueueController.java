@@ -14,9 +14,10 @@ public class QueueController {
     private final QueueService queueService;
 
     // 대기열 등록
+    // 대기열 ID는 서버가 발급한다. 클라이언트가 보낸 userId는 받지 않는다(남의 ID로 토큰을 가로채지 못하게)
     @PostMapping("/register")
-    public Mono<QueueResponse> register(@RequestParam String userId) {
-        return queueService.registerQueue(userId);
+    public Mono<QueueResponse> register() {
+        return queueService.registerQueue();
     }
 
     // 순번 확인

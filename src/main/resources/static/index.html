@@ -79,14 +79,16 @@
     const BATCH_INTERVAL_SEC = 3;
     const RING_LENGTH = 2 * Math.PI * 108;
 
-    const userId = "user_" + Math.floor(Math.random() * 10000);
+    // 대기열 ID는 서버가 등록 응답으로 발급한다
+    let userId = null;
     let timer = null;
     let initialRank = null;
 
     // 1. 진입 시 바로 등록
-    fetch(`/api/register?userId=${userId}`, { method: 'POST' })
+    fetch('/api/register', { method: 'POST' })
         .then(res => res.json())
         .then(data => {
+            userId = data.userId;
             document.getElementById('registered-at').innerText = formatClock(new Date());
             handle(data);
             // 1초마다 순번 조회 (Polling)
@@ -165,6 +167,7 @@
     }
 
     function leave() {
+        if (!userId) return;
         fetch(`/api/leave?userId=${userId}`, { method: 'POST' })
             .then(() => {
                 clearInterval(timer);
