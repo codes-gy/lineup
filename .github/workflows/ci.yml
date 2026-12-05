@@ -29,12 +29,23 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+      # 실제 Redis 통합 테스트 전용. 스프링 컨텍스트 테스트가 띄운 입장 스케줄러(3초마다 ZPOPMIN)가
+      # 위 Redis를 쓰므로, 같은 Redis를 쓰면 통합 테스트 도중 대기자를 꺼내 가요
+      redis-it:
+        image: redis:7-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
 
     env:
       REDIS_HOST: localhost
       REDIS_PORT: 6379
-      # 실제 Redis 통합 테스트(QueueServiceRedisIntegrationTest)를 켜요. 이 Redis는 테스트가 FLUSHDB해요.
-      LINEUP_TEST_REDIS_PORT: 6379
+      # 실제 Redis 통합 테스트(QueueServiceRedisIntegrationTest)를 켜요. 이 Redis(redis-it)는 테스트가 FLUSHDB해요.
+      LINEUP_TEST_REDIS_PORT: 6380
 
     steps:
       - name: Checkout
