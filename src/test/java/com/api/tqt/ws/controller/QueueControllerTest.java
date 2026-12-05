@@ -3,22 +3,20 @@ package com.api.tqt.ws.controller;
 import com.api.tqt.ws.dto.QueueResponse;
 import com.api.tqt.ws.error.GlobalExceptionHandler;
 import com.api.tqt.ws.metrics.QueueMetrics;
+import com.api.tqt.ws.service.QueueLuaScripts;
 import com.api.tqt.ws.service.QueueService;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.core.ReactiveRedisTemplate;
-import org.springframework.data.redis.core.ReactiveSetOperations;
-import org.springframework.data.redis.core.ReactiveValueOperations;
-import org.springframework.data.redis.core.ReactiveZSetOperations;
 import org.springframework.test.web.reactive.server.WebTestClient;
-import reactor.core.publisher.Mono;
+import reactor.core.publisher.Flux;
 
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.anyDouble;
-import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -33,24 +31,15 @@ import static org.mockito.Mockito.when;
 class QueueControllerTest {
 
     private WebTestClient client;
-    private ReactiveZSetOperations<String, String> zSetOps;
-    private ReactiveValueOperations<String, String> valueOps;
+    private ReactiveRedisTemplate<String, String> redisTemplate;
 
     @BeforeEach
     void setUp() {
-        ReactiveRedisTemplate<String, String> redisTemplate = mock(ReactiveRedisTemplate.class);
-        zSetOps = mock(ReactiveZSetOperations.class);
-        ReactiveSetOperations<String, String> setOps = mock(ReactiveSetOperations.class);
-        valueOps = mock(ReactiveValueOperations.class);
-        when(redisTemplate.opsForZSet()).thenReturn(zSetOps);
-        when(redisTemplate.opsForSet()).thenReturn(setOps);
-        when(redisTemplate.opsForValue()).thenReturn(valueOps);
-        when(zSetOps.add(eq("queue:ticket:wait"), anyString(), anyDouble())).thenReturn(Mono.just(true));
-        when(zSetOps.rank(eq("queue:ticket:wait"), anyString())).thenReturn(Mono.just(0L));
-        // 대기열에 없는 ID (클라이언트가 지어낸 ID)
-        when(zSetOps.rank("queue:ticket:wait", "user_42")).thenReturn(Mono.empty());
-        when(setOps.isMember(anyString(), anyString())).thenReturn(Mono.just(false));
-        when(valueOps.get(anyString())).thenReturn(Mono.empty());
+        redisTemplate = mock(ReactiveRedisTemplate.class);
+        // 새 등록은 순번 0, 그 밖의 ID(클라이언트가 지어낸 user_42 등)는 대기열에 없음
+        when(redisTemplate.execute(eq(QueueLuaScripts.REGISTER), anyList(), anyList())).thenReturn(Flux.just(0L));
+        when(redisTemplate.execute(eq(QueueLuaScripts.STATUS), anyList(), anyList()))
+                .thenReturn(Flux.just(List.of("NOT_FOUND")));
 
         QueueService service = new QueueService(redisTemplate, new QueueMetrics(new SimpleMeterRegistry()));
         client = WebTestClient.bindToController(new QueueController(service))
@@ -90,7 +79,7 @@ class QueueControllerTest {
     @Test
     void 대기_중인_ID로_다시_등록하면_순번을_유지하고_맨_뒤로_다시_줄을_세우지_않는다() {
         String waitingId = UUID.randomUUID().toString();
-        when(zSetOps.rank("queue:ticket:wait", waitingId)).thenReturn(Mono.just(7L));
+        statusOf(waitingId, List.of("WAITING", "7"));
 
         QueueResponse response = client.post().uri("/api/register?userId=" + waitingId)
                 .exchange()
@@ -102,13 +91,13 @@ class QueueControllerTest {
         assertThat(response.getStatus()).isEqualTo("WAITING");
         assertThat(response.getRank()).isEqualTo(7L);
         // 새로고침마다 새 ID로 맨 뒤에 다시 넣지 않는다
-        verify(zSetOps, never()).add(anyString(), anyString(), anyDouble());
+        verify(redisTemplate, never()).execute(eq(QueueLuaScripts.REGISTER), anyList(), anyList());
     }
 
     @Test
     void 입장_허용된_ID로_다시_등록하면_대기열에_다시_넣지_않고_같은_토큰을_준다() {
         String allowedId = UUID.randomUUID().toString();
-        when(valueOps.get("queue:ticket:allow:" + allowedId)).thenReturn(Mono.just("tok-1"));
+        statusOf(allowedId, List.of("ALLOWED", "tok-1"));
 
         QueueResponse response = client.post().uri("/api/register?userId=" + allowedId)
                 .exchange()
@@ -119,7 +108,7 @@ class QueueControllerTest {
         assertThat(response.getUserId()).isEqualTo(allowedId);
         assertThat(response.getStatus()).isEqualTo("ALLOWED");
         assertThat(response.getToken()).isEqualTo("tok-1");
-        verify(zSetOps, never()).add(anyString(), anyString(), anyDouble());
+        verify(redisTemplate, never()).execute(eq(QueueLuaScripts.REGISTER), anyList(), anyList());
     }
 
     @Test
@@ -137,6 +126,12 @@ class QueueControllerTest {
         client.post().uri("/api/leave")
                 .exchange()
                 .expectStatus().isBadRequest();
+    }
+
+    private void statusOf(String userId, List<String> result) {
+        when(redisTemplate.execute(QueueLuaScripts.STATUS,
+                List.of("queue:ticket:allow:" + userId, "queue:ticket:wait"), List.of(userId)))
+                .thenReturn(Flux.just(result));
     }
 
     private String register() {

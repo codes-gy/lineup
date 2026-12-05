@@ -14,6 +14,12 @@ import org.springframework.data.redis.core.ReactiveRedisTemplate;
 import org.springframework.data.redis.serializer.RedisSerializationContext;
 
 import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import static com.api.tqt.ws.service.QueueService.ADMIT_BATCH_SIZE;
 import static com.api.tqt.ws.service.QueueService.WAIT_KEY;
@@ -134,6 +140,93 @@ class QueueServiceRedisIntegrationTest {
 
         assertThat(redisTemplate.hasKey("token:" + token).block()).isFalse();
         assertThat(queueService.getQueueStatus(userId).block().getStatus()).isEqualTo("NOT_FOUND");
+    }
+
+    @Test
+    void 동시에_등록해도_대기열_점수가_겹치지_않는다() {
+        // 점수가 겹치면(같은 밀리초) ZSET은 ID 문자열 순서로 줄을 세운다. 도착 순서를 지키려면 점수가 모두 달라야 한다
+        int users = 200;
+        Flux.range(0, users)
+                .flatMap(i -> queueService.registerQueue(), 64)
+                .then()
+                .block(Duration.ofSeconds(30));
+
+        List<Double> scores = redisTemplate.opsForZSet().rangeWithScores(WAIT_KEY, org.springframework.data.domain.Range.unbounded())
+                .map(tuple -> tuple.getScore())
+                .collectList().block();
+        assertThat(scores).hasSize(users);
+        assertThat(scores).doesNotHaveDuplicates();
+    }
+
+    @Test
+    void 쉬지_않고_연달아_등록해도_등록한_순서대로_순번이_매겨진다() {
+        List<String> ids = new ArrayList<>();
+        for (int i = 0; i < 50; i++) {
+            ids.add(register().getUserId());
+        }
+
+        for (int i = 0; i < ids.size(); i++) {
+            assertThat(rank(ids.get(i))).as("%d번째로 등록한 ID의 순번", i).isEqualTo((long) i);
+        }
+    }
+
+    @Test
+    void 시퀀스가_없을_때도_예전_시각_점수로_기다리던_사람보다_뒤에_선다() {
+        // 배포 전 코드는 등록 시각(밀리초)을 점수로 썼다. 배포 직후 새로 온 사람이 그 앞에 끼어들면 안 된다
+        redisTemplate.opsForZSet().add(WAIT_KEY, "legacy-user", (double) Instant.now().toEpochMilli()).block();
+
+        String newcomer = register().getUserId();
+
+        assertThat(rank("legacy-user")).isZero();
+        assertThat(rank(newcomer)).isEqualTo(1L);
+    }
+
+    @Test
+    void 입장_허용_때_토큰_키와_허용_키는_같은_시각에_만료된다() {
+        String userId = register().getUserId();
+        queueService.admitUsers().block();
+        String token = queueService.getQueueStatus(userId).block().getToken();
+
+        Long tokenExpireAt = pexpiretime("token:" + token);
+        Long allowExpireAt = pexpiretime("queue:ticket:allow:" + userId);
+
+        assertThat(tokenExpireAt).isPositive();
+        assertThat(tokenExpireAt).isEqualTo(allowExpireAt);
+    }
+
+    @Test
+    void 입장_처리와_이탈이_겹쳐도_이탈한_사람에게_입장_허용이나_토큰이_남지_않는다() {
+        int users = 200;
+        List<String> ids = new ArrayList<>();
+        for (int i = 0; i < users; i++) {
+            ids.add(register().getUserId());
+        }
+
+        // 입장 처리(5명씩)를 계속 돌리면서 동시에 모두 이탈시킨다
+        Mono<Void> admitting = Flux.range(0, users / (int) ADMIT_BATCH_SIZE + 5)
+                .concatMap(i -> queueService.admitUsers())
+                .then()
+                .subscribeOn(Schedulers.parallel());
+        Mono<Void> leaving = Flux.fromIterable(ids)
+                .flatMap(id -> queueService.leaveQueue(id), 32)
+                .then()
+                .subscribeOn(Schedulers.parallel());
+        Mono.when(admitting, leaving).block(Duration.ofSeconds(30));
+
+        for (String id : ids) {
+            assertThat(redisTemplate.hasKey("queue:ticket:allow:" + id).block()).as("이탈한 %s의 허용 키", id).isFalse();
+        }
+        assertThat(redisTemplate.keys("token:*").collectList().block()).isEmpty();
+        assertThat(redisTemplate.opsForZSet().size(WAIT_KEY).block()).isZero();
+    }
+
+    private Long pexpiretime(String key) {
+        // 키의 절대 만료 시각(Unix ms). Redis 7 이상
+        return redisTemplate.execute(
+                        org.springframework.data.redis.core.script.RedisScript.of(
+                                "return redis.call('PEXPIRETIME', KEYS[1])", Long.class),
+                        List.of(key))
+                .next().block();
     }
 
     private QueueResponse register() {
