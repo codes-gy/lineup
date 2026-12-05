@@ -41,7 +41,12 @@ public class GlobalExceptionHandler  {
     @ExceptionHandler(Exception.class)
     public ResponseEntity<?> handleException(Exception e, ServerWebExchange exchange) {
         // 원인은 서버 로그에만 남기고, 응답에는 예외 메시지(Redis 주소 등 내부 정보)를 내보내지 않는다
-        log.error("[오류] 처리되지 않은 예외 - {} {}", exchange.getRequest().getMethod(), exchange.getRequest().getPath(), e);
+        log.atError()
+                .setCause(e)
+                .addKeyValue("event", "http.error")
+                .addKeyValue("method", exchange.getRequest().getMethod().name())
+                .addKeyValue("path", exchange.getRequest().getPath().value())
+                .log("[오류] 처리되지 않은 예외 - {} {}", exchange.getRequest().getMethod(), exchange.getRequest().getPath());
         if (isHtmlRequest(exchange)) {
             // 브라우저 요청이면 /error/500.html로 이동
             return redirect("/error/500.html");

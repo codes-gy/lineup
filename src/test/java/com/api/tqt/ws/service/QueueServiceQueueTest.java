@@ -9,26 +9,28 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.data.redis.core.ReactiveRedisTemplate;
 import org.springframework.data.redis.core.ReactiveValueOperations;
 import org.springframework.data.redis.core.ReactiveZSetOperations;
-import reactor.core.publisher.Mono;
+import reactor.core.publisher.Flux;
 import reactor.test.StepVerifier;
 
-import java.time.Duration;
-import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 
+import static com.api.tqt.ws.service.QueueService.SEQ_KEY;
 import static com.api.tqt.ws.service.QueueService.WAIT_KEY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyDouble;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * 대기열 등록 · 순번 조회 · 이탈 · 토큰 발급의 핵심 로직을 Redis 없이(목) 검증한다.
+ * 대기열 등록 · 순번 조회 · 이탈의 Java 쪽 로직(어떤 스크립트를 어떤 키로 부르는지, 결과 해석, 재등록 판단)을
+ * Redis 없이(목) 검증한다. 스크립트 자체의 동작(순서 · TTL · 원자성)은 QueueServiceRedisIntegrationTest가 본다.
  */
 @SuppressWarnings("unchecked")
 class QueueServiceQueueTest {
@@ -47,12 +49,10 @@ class QueueServiceQueueTest {
         valueOps = mock(ReactiveValueOperations.class);
         when(redisTemplate.opsForZSet()).thenReturn(zSetOps);
         when(redisTemplate.opsForValue()).thenReturn(valueOps);
-        when(valueOps.get(anyString())).thenReturn(Mono.empty());
-        when(valueOps.set(anyString(), anyString(), any(Duration.class))).thenReturn(Mono.just(true));
-        when(zSetOps.remove(anyString(), any())).thenReturn(Mono.just(0L));
-        when(zSetOps.add(eq(WAIT_KEY), anyString(), anyDouble())).thenReturn(Mono.just(true));
-        when(zSetOps.rank(eq(WAIT_KEY), anyString())).thenReturn(Mono.empty());
-        when(redisTemplate.delete(any(String[].class))).thenReturn(Mono.just(0L));
+        when(redisTemplate.execute(eq(QueueLuaScripts.REGISTER), anyList(), anyList())).thenReturn(Flux.just(0L));
+        when(redisTemplate.execute(eq(QueueLuaScripts.STATUS), anyList(), anyList()))
+                .thenReturn(Flux.just(List.of("NOT_FOUND")));
+        when(redisTemplate.execute(eq(QueueLuaScripts.LEAVE), anyList(), anyList())).thenReturn(Flux.just(0L));
 
         queueService = new QueueService(redisTemplate, new QueueMetrics(new SimpleMeterRegistry()));
     }
@@ -60,28 +60,30 @@ class QueueServiceQueueTest {
     // ---- 등록 ----
 
     @Test
-    void 새로_등록하면_UUID_ID를_등록_시각_점수로_대기열에_넣고_WAITING과_순번을_돌려준다() {
-        when(zSetOps.rank(eq(WAIT_KEY), anyString())).thenReturn(Mono.just(3L));
-        long before = Instant.now().toEpochMilli();
+    void 새로_등록하면_UUID_ID를_시퀀스_점수_스크립트로_대기열에_넣고_WAITING과_순번을_돌려준다() {
+        when(redisTemplate.execute(eq(QueueLuaScripts.REGISTER), anyList(), anyList())).thenReturn(Flux.just(3L));
 
         QueueResponse response = queueService.registerQueue().block();
 
-        ArgumentCaptor<String> idCaptor = ArgumentCaptor.forClass(String.class);
-        ArgumentCaptor<Double> scoreCaptor = ArgumentCaptor.forClass(Double.class);
-        verify(zSetOps).add(eq(WAIT_KEY), idCaptor.capture(), scoreCaptor.capture());
-        assertThat(response.getUserId()).isEqualTo(idCaptor.getValue());
+        ArgumentCaptor<List<String>> keys = ArgumentCaptor.forClass(List.class);
+        ArgumentCaptor<List<String>> args = ArgumentCaptor.forClass(List.class);
+        verify(redisTemplate).execute(eq(QueueLuaScripts.REGISTER), keys.capture(), args.capture());
+        assertThat(keys.getValue()).containsExactly(WAIT_KEY, SEQ_KEY);
+        assertThat(args.getValue()).containsExactly(response.getUserId());
         assertThat(UUID.fromString(response.getUserId()).version()).isEqualTo(4);
-        assertThat(scoreCaptor.getValue()).isBetween((double) before, (double) Instant.now().toEpochMilli());
         assertThat(response.getStatus()).isEqualTo("WAITING");
         assertThat(response.getRank()).isEqualTo(3L);
         assertThat(response.getToken()).isNull();
+        // 등록 시각(밀리초) 점수로 따로 ZADD하지 않는다
+        verifyNoInteractions(zSetOps);
     }
 
     @Test
     void 빈_ID를_보내면_새로_등록한다() {
         queueService.registerQueue(" ").block();
 
-        verify(zSetOps).add(eq(WAIT_KEY), anyString(), anyDouble());
+        verify(redisTemplate).execute(eq(QueueLuaScripts.REGISTER), anyList(), anyList());
+        verify(redisTemplate, never()).execute(eq(QueueLuaScripts.STATUS), anyList(), anyList());
     }
 
     @Test
@@ -89,13 +91,13 @@ class QueueServiceQueueTest {
         QueueResponse response = queueService.registerQueue("made-up-id").block();
 
         assertThat(response.getUserId()).isNotEqualTo("made-up-id");
-        verify(zSetOps, never()).add(eq(WAIT_KEY), eq("made-up-id"), anyDouble());
-        verify(zSetOps).add(eq(WAIT_KEY), eq(response.getUserId()), anyDouble());
+        verify(redisTemplate).execute(QueueLuaScripts.REGISTER, List.of(WAIT_KEY, SEQ_KEY), List.of(response.getUserId()));
     }
 
     @Test
-    void 대기_중인_ID로_다시_등록하면_ZADD를_하지_않고_지금_순번을_돌려준다() {
-        when(zSetOps.rank(WAIT_KEY, "u-1")).thenReturn(Mono.just(12L));
+    void 대기_중인_ID로_다시_등록하면_새로_넣지_않고_지금_순번을_돌려준다() {
+        when(redisTemplate.execute(QueueLuaScripts.STATUS, List.of(ALLOW_PREFIX + "u-1", WAIT_KEY), List.of("u-1")))
+                .thenReturn(Flux.just(List.of("WAITING", "12")));
 
         StepVerifier.create(queueService.registerQueue("u-1"))
                 .assertNext(response -> {
@@ -104,14 +106,15 @@ class QueueServiceQueueTest {
                     assertThat(response.getRank()).isEqualTo(12L);
                 })
                 .verifyComplete();
-        verify(zSetOps, never()).add(anyString(), anyString(), anyDouble());
+        verify(redisTemplate, never()).execute(eq(QueueLuaScripts.REGISTER), anyList(), anyList());
     }
 
     // ---- 순번 조회 ----
 
     @Test
-    void 대기_중이면_ZRANK_값을_0부터_시작하는_순번으로_돌려준다() {
-        when(zSetOps.rank(WAIT_KEY, "u-1")).thenReturn(Mono.just(0L));
+    void 대기_중이면_스크립트가_준_순번을_0부터_시작하는_순번으로_돌려준다() {
+        when(redisTemplate.execute(eq(QueueLuaScripts.STATUS), anyList(), anyList()))
+                .thenReturn(Flux.just(List.of("WAITING", "0")));
 
         StepVerifier.create(queueService.getQueueStatus("u-1"))
                 .assertNext(response -> {
@@ -133,8 +136,9 @@ class QueueServiceQueueTest {
     }
 
     @Test
-    void 입장_허용_키가_있으면_대기열은_보지_않고_ALLOWED와_토큰을_돌려준다() {
-        when(valueOps.get(ALLOW_PREFIX + "u-1")).thenReturn(Mono.just("tok-1"));
+    void 순번_조회는_입장_허용_키와_대기열을_한_스크립트로_읽는다() {
+        when(redisTemplate.execute(eq(QueueLuaScripts.STATUS), anyList(), anyList()))
+                .thenReturn(Flux.just(List.of("ALLOWED", "tok-1")));
 
         StepVerifier.create(queueService.getQueueStatus("u-1"))
                 .assertNext(response -> {
@@ -143,50 +147,25 @@ class QueueServiceQueueTest {
                     assertThat(response.getToken()).isEqualTo("tok-1");
                 })
                 .verifyComplete();
+        verify(redisTemplate).execute(QueueLuaScripts.STATUS, List.of(ALLOW_PREFIX + "u-1", WAIT_KEY), List.of("u-1"));
+        // GET과 ZRANK를 따로 보내면 그 사이에 입장 처리가 끼어 NOT_FOUND로 보일 수 있다
+        verify(valueOps, never()).get(anyString());
         verify(zSetOps, never()).rank(anyString(), any());
-    }
-
-    // ---- 토큰 발급 ----
-
-    @Test
-    void 토큰은_UUID로_만들고_token_키에_사용자_ID를_5분_TTL로_저장한다() {
-        String token = queueService.generateToken("u-1").block();
-
-        assertThat(UUID.fromString(token).version()).isEqualTo(4);
-        verify(valueOps).set("token:" + token, "u-1", Duration.ofMinutes(5));
-    }
-
-    @Test
-    void 토큰은_발급할_때마다_다르다() {
-        String first = queueService.generateToken("u-1").block();
-        String second = queueService.generateToken("u-1").block();
-
-        assertThat(first).isNotEqualTo(second);
     }
 
     // ---- 이탈 ----
 
     @Test
-    void 입장_허용된_사용자가_이탈하면_입장_허용_키와_진입_토큰도_지워진다() {
-        when(valueOps.get(ALLOW_PREFIX + "u-1")).thenReturn(Mono.just("tok-1"));
-        when(redisTemplate.delete(ALLOW_PREFIX + "u-1", "token:tok-1")).thenReturn(Mono.just(2L));
+    void 이탈은_대기열_키와_입장_허용_키를_한_스크립트로_지운다() {
+        when(redisTemplate.execute(eq(QueueLuaScripts.LEAVE), anyList(), anyList())).thenReturn(Flux.just(1L));
 
         StepVerifier.create(queueService.leaveQueue("u-1"))
                 .expectNext(1L)
                 .verifyComplete();
 
-        verify(redisTemplate).delete(ALLOW_PREFIX + "u-1", "token:tok-1");
-    }
-
-    @Test
-    void 대기_중인_사용자가_이탈하면_대기열에서_빠진다() {
-        when(zSetOps.remove(WAIT_KEY, "u-1")).thenReturn(Mono.just(1L));
-
-        StepVerifier.create(queueService.leaveQueue("u-1"))
-                .expectNext(1L)
-                .verifyComplete();
-
-        verify(zSetOps).remove(WAIT_KEY, "u-1");
+        verify(redisTemplate).execute(QueueLuaScripts.LEAVE, List.of(WAIT_KEY, ALLOW_PREFIX + "u-1"), List.of("u-1", "token:"));
+        verify(zSetOps, never()).remove(anyString(), any());
+        verify(redisTemplate, never()).delete(any(String[].class));
     }
 
     @Test

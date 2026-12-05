@@ -37,6 +37,8 @@
 | 새로고침하면 새 ID로 맨 뒤에 다시 섰고, 버려진 ID가 입장 슬롯을 차지했어요. 입장 허용 뒤 이탈해도 토큰이 5분간 살아 있었어요 | 이미 받은 ID로 재등록하면 상태를 이어 주고(대기 화면은 `sessionStorage`에 보관), 이탈 때 허용 키 · 토큰도 삭제 ([ADR 0003](docs/adr/0003-resume-queue-with-issued-id.md)) | 재등록 3번에도 같은 ID · 순번 유지, 대기열에 추가 없음, 이탈 뒤 `ticket.html` 403 ([기록](docs/troubleshooting/refresh-resets-queue-position.md)) |
 | 등록 · 순번 · 토큰 발급 · 이탈을 검증하는 테스트가 없었어요 | 목 단위 테스트 + 환경변수로 켜는 실제 Redis 통합 테스트 ([ADR 0004](docs/adr/0004-opt-in-redis-integration-test.md)) | 테스트 21개 → 44개(실제 Redis 6개 포함) ([기록](docs/troubleshooting/missing-core-queue-tests.md)) |
 | 누구나 부르는 `/api/test-error`가 있었고, 500 응답에 예외 메시지(내부 주소 등)를 그대로 내보냈어요 | 엔드포인트 삭제, 500은 고정 문구 + 서버 로그 | `/api/test-error` 404, 응답에 예외 메시지 없음 ([기록](docs/troubleshooting/error-message-leak.md)) |
+| 입장 처리와 이탈이 겹치면 이탈한 사람에게 입장 허용 · 토큰이 남았고, 토큰 키와 허용 키의 만료 시각이 달랐어요 | 입장 처리 · 상태 조회 · 이탈을 Lua 스크립트 하나씩으로 원자 처리 ([ADR 0005](docs/adr/0005-atomic-queue-transitions-with-lua.md)) | 10회 반복에서 남은 허용 키 126개 → 0개, 만료 시각 차이 50건 중 50건 → 0건 ([기록](docs/troubleshooting/admit-leave-race.md)) |
+| 등록 점수가 밀리초라 같은 밀리초에 온 사람끼리는 순번이 ID 문자열 순서(사실상 무작위)였어요 | `INCR` 시퀀스를 점수로 써서 Redis 도착 순서대로 ([ADR 0006](docs/adr/0006-sequence-score-for-arrival-order.md)) | 200명 동시 등록 10회에서 겹친 점수 1,799개 → 0개 ([기록](docs/troubleshooting/same-millisecond-order.md)) |
 | 5,000명 순간 트래픽에서 응답 지연 · 실패 여부 | Non-blocking WebFlux + Redis ZSET | 첫 측정 실패 0건, p95 3.25ms. 2026-12-05 재측정(Docker k6, 다른 환경) p95 29.7~89.3ms, 실패율 0.00%(최대 1건) ([부하 테스트](#부하-테스트-결과-및-분석)) |
 
 ## 🛠️ 기술 스택과 고른 이유
@@ -83,12 +85,12 @@ POST /api/register                      GET /api/status                        G
 
 | 단계 | 요청 | 하는 일 |
 | --- | --- | --- |
-| 1. 등록 | `POST /api/register` | 서버가 추측할 수 없는 대기열 ID(UUID v4)를 발급하고 `queue:ticket:wait`(ZSET)에 넣어요. 응답의 `userId`가 이 ID예요. 클라이언트가 ID를 정할 수 없어요. |
+| 1. 등록 | `POST /api/register` | 서버가 추측할 수 없는 대기열 ID(UUID v4)를 발급하고 `queue:ticket:wait`(ZSET)에 넣어요. 점수는 `INCR queue:ticket:seq` 값이라 Redis에 도착한 순서가 곧 순번이에요. 응답의 `userId`가 이 ID예요. 클라이언트가 ID를 정할 수 없어요. |
 | 1-1. 재등록 | `POST /api/register?userId={발급 ID}` | 그 ID가 대기 중이면 지금 순번을, 입장 허용됐으면 같은 토큰을 돌려주고 대기열에 다시 넣지 않아요. 대기열에 없는 ID면 무시하고 새 ID를 발급해요. 대기 화면은 새로고침 때 이렇게 불러요. |
-| 2. 입장 허용 | 스케줄러 (3초마다) | 대기열 앞 5명을 꺼내 진입 토큰을 **한 번** 발급하고, `token:{UUID}`와 `queue:ticket:allow:{ID}`를 같은 5분 TTL로 저장해요. |
+| 2. 입장 허용 | 스케줄러 (3초마다) | Lua 스크립트 하나로 대기열 앞 5명을 꺼내 진입 토큰을 **한 번** 발급하고, `token:{UUID}`와 `queue:ticket:allow:{ID}`를 같은 5분 TTL로 저장해요(만료 시각도 같아요). |
 | 3. 순번 조회 | `GET /api/status?userId={발급 ID}` | 입장 허용 키가 있으면 `ALLOWED`와 **같은 토큰**을, 없으면 대기 순번(`WAITING`)이나 `NOT_FOUND`를 돌려줘요. 5분이 지나면 다시 줄을 서야 해요. |
 | 4. 진입 | `GET /ticket.html?token=...` | `ValidationFilter`가 `token:{UUID}` 키가 있는지만 확인해요. 없으면 401(토큰 없음)/403(만료·위조) 화면으로 303 리다이렉트해요. |
-| 이탈 | `POST /api/leave?userId={발급 ID}` | 대기열(ZSET)에서 빠지고, 이미 입장 허용됐으면 허용 키와 진입 토큰도 지워요. |
+| 이탈 | `POST /api/leave?userId={발급 ID}` | 대기열(ZSET)에서 빠지고, 이미 입장 허용됐으면 허용 키와 진입 토큰도 지워요. 입장 처리와 겹쳐도 되도록 Lua 스크립트 하나로 해요. |
 
 
 ## ▶️ 실행 방법
@@ -123,26 +125,27 @@ docker run -d --name lineup-redis -p 6379:6379 redis:7-alpine
 
 ## ✅ 테스트 실행 방법
 
-단위 테스트는 Redis를 목(Mockito)으로 바꿔서 돌기 때문에 **Redis 없이** 실행돼요. JDK 21만 있으면 돼요. 실제 Redis 통합 테스트(6개)는 `LINEUP_TEST_REDIS_PORT`를 줄 때만 돌아요([ADR 0004](docs/adr/0004-opt-in-redis-integration-test.md)).
+단위 테스트는 Redis를 목(Mockito)으로 바꿔서 돌기 때문에 **Redis 없이** 실행돼요. JDK 21만 있으면 돼요. 실제 Redis 통합 테스트(11개)는 `LINEUP_TEST_REDIS_PORT`를 줄 때만 돌아요([ADR 0004](docs/adr/0004-opt-in-redis-integration-test.md)).
 
 GitHub Actions(`.github/workflows/ci.yml`)가 모든 PR(쌓인 PR 포함)과 `develop` · `main` push에서 JDK 21 + Redis 7 서비스 컨테이너로 `./gradlew build`를 돌려요. 배포 job은 없어요.
 
 ```bash
-./gradlew test                                   # 전체 48개 중 42개 실행, 통합 테스트 6개는 건너뜀
+./gradlew test                                   # 전체 55개 중 44개 실행, 통합 테스트 11개는 건너뜀
 ./gradlew test --tests '*QueueControllerTest'     # 테스트 클래스 하나만
 
 # 실제 Redis 통합 테스트까지 (테스트가 이 Redis를 FLUSHDB해요)
 docker run -d --name lineup-test-redis -p 6390:6379 redis:7-alpine
-LINEUP_TEST_REDIS_PORT=6390 ./gradlew test --rerun   # 48개 전부
+LINEUP_TEST_REDIS_PORT=6390 ./gradlew test --rerun   # 55개 전부
 ```
 
 | 테스트 | 확인하는 것 |
 | --- | --- |
 | `QueueControllerTest` | 등록하면 클라이언트가 지어낸 `userId`가 아니라 서버가 발급한 UUID v4를 돌려주는지, 발급 ID로 재등록하면 순번 · 토큰을 이어 주는지, `/api/test-error`가 없는지, `userId` 없는 요청이 400인지 |
-| `QueueServiceQueueTest` | 등록 · 재등록 · 순번 조회(`WAITING`/`NOT_FOUND`/`ALLOWED`) · 토큰 발급(5분 TTL) · 이탈 (목) |
-| `QueueServiceRedisIntegrationTest` | 실제 Redis에서 등록 순서대로 순번, 재등록 시 인원 유지, 허용 키 · 토큰 TTL, 한 틱 5명, 이탈 시 토큰 삭제 |
+| `QueueServiceQueueTest` | 등록 · 재등록 · 순번 조회(`WAITING`/`NOT_FOUND`/`ALLOWED`) · 이탈이 어떤 Lua 스크립트를 어떤 키로 부르고 결과를 어떻게 해석하는지 (목) |
+| `QueueServiceRedisIntegrationTest` | 실제 Redis에서 등록 순서대로 순번, 동시 등록 점수 중복 없음, 예전 시각 점수 대기자 뒤에 서기, 재등록 시 인원 유지, 허용 키 · 토큰 TTL과 같은 만료 시각, 한 틱 5명, 이탈 시 토큰 삭제, 입장 처리 · 이탈 경합 |
+| `QueueServiceLoggingTest` | 대기열 이벤트가 키-값 구조화 로그로 남는지, 로그에 대기열 ID가 없는지 |
 | `GlobalExceptionHandlerTest` | 500 응답에 예외 메시지를 넣지 않는지, 브라우저 요청은 500 화면으로 보내는지, 400 · 405 같은 클라이언트 오류를 500으로 바꾸지 않는지 |
-| `QueueServiceAdmissionTest` | 입장 허용이 5분 TTL 키로 저장되는지, 반복 조회해도 같은 토큰인지, 만료 후 `NOT_FOUND`인지 |
+| `QueueServiceAdmissionTest` | 입장 허용이 스크립트 하나(5분 TTL, 서로 다른 UUID 토큰 후보)로 처리되는지, 반복 조회해도 같은 토큰인지, 만료 후 `NOT_FOUND`인지 |
 | `QueueServiceMetricsTest` | 입장 스케줄러 · 대기 인원 측정이 지표를 올바르게 남기는지 |
 | `ValidationFilterTest` | 토큰 없음 401 / 만료·위조 403 / 유효 토큰 통과 |
 | `QueueMetricsTest` | 지표 이름 · 태그 |
@@ -168,6 +171,26 @@ Spring Boot Actuator + Micrometer(Prometheus)로 지표를 내보냅니다. 외�
 | --- | --- |
 | `GET /actuator/health` | 상태 확인 (Redis 연결 포함) |
 | `GET /actuator/prometheus` | Prometheus 수집 |
+
+### 구조화 로그
+
+대기열 이벤트는 SLF4J 키-값 필드(`event`, `outcome` 등)를 붙여 남겨요. `LOGGING_STRUCTURED_FORMAT_CONSOLE=logstash`(또는 `ecs`)를 주면 Spring Boot 기본 구조화 로그로 한 줄에 JSON 하나씩 나가요. 대기열 ID와 진입 토큰은 권한(bearer)이라 로그에 남기지 않아요([ADR 0007](docs/adr/0007-structured-logs-without-queue-id.md)).
+
+| `event` | 레벨 | 필드 |
+| --- | --- | --- |
+| `queue.admit` | INFO(입장 있음) · DEBUG(빈 틱) · ERROR(실패) | `outcome`(`admitted`/`empty`/`failed`), `admitted`, `batchSize` |
+| `queue.register` | DEBUG | `outcome`(`new`/`unknown_id`/`resumed`), `rank` 또는 `status` |
+| `queue.leave` | DEBUG | `removed` |
+| `entry.reject` | DEBUG | `reason`(`missing`/`invalid`) |
+| `queue.waiting.sample` | WARN | `outcome`(`failed`) |
+| `http.error` | ERROR | `method`, `path` |
+
+```bash
+LOGGING_STRUCTURED_FORMAT_CONSOLE=logstash LOGGING_LEVEL_COM_API_TQT_WS=DEBUG ./gradlew bootRun
+# {"@timestamp":"...","message":"[스케줄러] 입장 허용 3명","level":"INFO",...,"event":"queue.admit","outcome":"admitted","admitted":3,"batchSize":5}
+```
+
+요청마다 생기는 이벤트를 DEBUG로 둔 건 부하 때 로그량 때문이에요. 로그 설정이 응답 시간에 주는 영향은 미측정이에요.
 
 ### 지표
 
@@ -284,7 +307,9 @@ docker run --rm -v "$PWD/monitoring":/w --entrypoint promtool prom/prometheus ch
 ```
 </details>
 
-### 3) 재측정 (2026-12-05, 지금 코드)
+### 3) 재측정 (2026-12-05, 2차 코드)
+
+> 이 절의 "지금 코드"는 2차 PR(`improve/phase2`) 코드예요. Lua 스크립트 · 시퀀스 점수로 바꾼 4차 코드는 미측정이에요.
 
 같은 시나리오(`load-test.js`, 50초, 최고 인원 300 · 1,000 · 3,000 · 5,000명, 실행마다 `FLUSHALL`)를 Docker k6로 다시 돌렸어요.
 
@@ -340,9 +365,10 @@ docker run --rm -v "$PWD/monitoring":/w --entrypoint promtool prom/prometheus ch
 - **사용자 인증이 없어요.** 대기열 ID가 곧 비밀값(bearer) 역할이라, ID나 진입 토큰을 넘겨받은 사람은 그대로 쓸 수 있어요. 둘 다 URL 쿼리 파라미터로 오가서 접근 로그 · 브라우저 기록에 남을 수 있어요. 실제 서비스라면 로그인 세션에 대기열을 묶어야 해요.
 - **진입 토큰은 1회용이 아니에요.** 5분 안에는 `ticket.html`을 몇 번이든 열 수 있어요.
 - 새로고침 때 순번을 이어 주는 ID는 탭의 `sessionStorage`에만 있어요. 다른 탭 · 브라우저에서 열면 새 ID로 맨 뒤에 서요.
-- 등록 점수가 밀리초 단위라 같은 밀리초에 등록한 사람끼리는 등록 순서가 아니라 ID 문자열 순서로 순번이 정해져요(ZSET 동점 처리). 엄밀한 선착순이 필요하면 `INCR` 순번을 점수로 쓰는 식으로 바꿔야 해요.
-- 입장 처리(`ZPOPMIN` 다음 허용 키 저장) 사이의 짧은 틈에 재등록하면 새 ID가 발급될 수 있어요(이전 ID는 그대로 입장 허용).
-- 입장 처리는 토큰 키와 입장 허용 키를 따로 저장해요(원자적이지 않음). 두 번째 저장이 실패하면 그 사용자는 대기열에서 빠진 채 `NOT_FOUND`가 돼요.
+- 순번은 Redis에 **도착한** 순서예요. 네트워크 지연이 다른 두 사람 중 누가 먼저 버튼을 눌렀는지는 알 수 없어요.
+- Lua 스크립트가 선언하지 않은 키(`token:*` 등)를 접두사로 조합해 써서 단일 Redis(Upstash 포함) 전제예요. Redis Cluster로 옮기려면 키 설계를 바꿔야 해요([ADR 0005](docs/adr/0005-atomic-queue-transitions-with-lua.md)). 두 키의 만료 시각이 같다는 건 Redis 7 이상(스크립트 안 시간 고정) 기준이에요.
+- `queue:ticket:seq`(등록 시퀀스)는 TTL 없이 계속 늘어요. double 점수 정밀도(2⁵³)까지는 충분해요.
 - 예전 버전이 남긴 TTL 없는 Set `queue:ticket:allow`는 더 이상 읽지 않아요. 이미 배포된 Redis라면 한 번 지워 주세요(`DEL queue:ticket:allow`).
 - 입장 스케줄러는 인스턴스마다 돌아서 여러 대로 늘리면 입장 속도가 배로 늘어요(`LineUpAdmissionRateTooHigh` 알림으로 감지만 함). 분산 락이나 리더 선출이 필요해요.
+- Lua 스크립트 · 시퀀스 점수로 바꾼 4차 코드의 부하 테스트는 미측정이에요. [재측정 결과](#3-재측정-2026-12-05-2차-코드)는 2차 코드 기준이에요.
 - 부하 테스트 재측정은 Docker k6로 해서 첫 측정(로컬 k6)과 조건이 달라요. 같은 코드로 다시 돌려도 5,000명 p95가 최대 3배까지 흔들려요(29.7 ↔ 89.3ms). 호스트 k6로 첫 측정과 같은 방식의 재측정은 미측정이에요.
