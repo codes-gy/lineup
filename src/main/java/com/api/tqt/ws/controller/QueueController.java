@@ -14,8 +14,10 @@ public class QueueController {
     private final QueueService queueService;
 
     // 대기열 등록
+    // 대기열 ID는 서버가 발급한다. 클라이언트가 지어낸 userId로는 등록할 수 없다(남의 ID로 토큰을 가로채지 못하게)
+    // 이미 발급받은 ID를 보내면(새로고침) 대기 중·입장 허용 상태일 때만 그 상태를 그대로 이어 준다
     @PostMapping("/register")
-    public Mono<QueueResponse> register(@RequestParam String userId) {
+    public Mono<QueueResponse> register(@RequestParam(required = false) String userId) {
         return queueService.registerQueue(userId);
     }
 
@@ -29,10 +31,5 @@ public class QueueController {
     @PostMapping("/leave")
     public Mono<Long> leave(@RequestParam String userId) {
         return queueService.leaveQueue(userId);
-    }
-
-    @GetMapping("/test-error")
-    public Mono<Void> testError() {
-        return Mono.error(new RuntimeException("에러 핸들러 테스트"));
     }
 }

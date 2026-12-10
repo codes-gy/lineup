@@ -33,7 +33,8 @@ public class ValidationFilter implements WebFilter {
 
             if (token == null || token.isBlank()) {
                 queueMetrics.recordMissingToken();
-                log.debug("[진입 검증] 토큰 없음 → 401");
+                log.atDebug().addKeyValue("event", "entry.reject").addKeyValue("reason", QueueMetrics.REASON_MISSING)
+                        .log("[진입 검증] 토큰 없음 → 401");
                 return redirectToErrorPage(exchange, "/error/401.html");
             }
 
@@ -43,7 +44,8 @@ public class ValidationFilter implements WebFilter {
                             return chain.filter(exchange); // 정상 진입 허용
                         } else {
                             queueMetrics.recordInvalidToken();
-                            log.debug("[진입 검증] 만료되었거나 유효하지 않은 토큰 → 403");
+                            log.atDebug().addKeyValue("event", "entry.reject").addKeyValue("reason", QueueMetrics.REASON_INVALID)
+                                    .log("[진입 검증] 만료되었거나 유효하지 않은 토큰 → 403");
                             return redirectToErrorPage(exchange, "/error/403.html");
                         }
                     });
