@@ -68,6 +68,18 @@ class QueueServiceMetricsTest {
     }
 
     @Test
+    void 다른_서버가_이미_입장시켜_게이트에_막힌_틱도_성공이라_마지막_성공_시각이_갱신된다() {
+        admitScriptReturns(Flux.just(QueueLuaScripts.ADMIT_GATED));
+
+        StepVerifier.create(queueService.admitUsers())
+                .expectNext(0L)
+                .verifyComplete();
+
+        assertThat(counter(QueueMetrics.ADMITTED)).isZero();
+        assertThat(gauge(QueueMetrics.SCHEDULER_LAST_SUCCESS)).isPositive();
+    }
+
+    @Test
     void Redis_오류로_틱이_실패하면_마지막_성공_시각은_갱신되지_않는다() {
         admitScriptReturns(Flux.error(new RedisConnectionFailureException("연결 실패")));
 

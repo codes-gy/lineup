@@ -84,6 +84,18 @@ class QueueServiceLoggingTest {
     }
 
     @Test
+    void 게이트에_막힌_틱은_빈_틱과_구분해_DEBUG로_남는다() {
+        when(redisTemplate.execute(eq(QueueLuaScripts.ADMIT), anyList(), anyList()))
+                .thenReturn(Flux.just(QueueLuaScripts.ADMIT_GATED));
+
+        queueService.admitUsers().block();
+
+        ILoggingEvent event = only("queue.admit");
+        assertThat(event.getLevel()).isEqualTo(Level.DEBUG);
+        assertThat(fields(event)).containsEntry("outcome", "gated");
+    }
+
+    @Test
     void 입장_처리_실패는_ERROR_구조화_로그와_원인_예외로_남는다() {
         when(redisTemplate.execute(eq(QueueLuaScripts.ADMIT), anyList(), anyList()))
                 .thenReturn(Flux.error(new RedisConnectionFailureException("연결 실패")));

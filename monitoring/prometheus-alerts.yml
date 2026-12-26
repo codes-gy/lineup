@@ -7,19 +7,22 @@ groups:
   - name: lineup-queue
     rules:
       # 대기 인원은 늘어나는데 아무도 입장하지 못함 → 입장 스케줄러가 멈췄거나 계속 실패
+      # 입장은 한 주기에 서버 한 대만 시키므로(ADR 0008) 서버별로 보면 나머지 서버는 늘 0명이다. 그래서 전체를 합쳐서 본다
+      # 대기 인원은 모든 서버가 같은 ZSET을 재는 값이라 합치지 않고 최댓값을 쓴다
       - alert: LineUpSchedulerStalled
         expr: |
-          delta(lineup_queue_waiting[5m]) > 0
+          max by (job, application) (delta(lineup_queue_waiting[5m])) > 0
           and
-          increase(lineup_queue_admitted_total[5m]) == 0
+          sum by (job, application) (increase(lineup_queue_admitted_total[5m])) == 0
         for: 5m
         labels:
           severity: critical
         annotations:
-          summary: "대기열이 늘어나는데 입장이 0명 ({{ $labels.instance }})"
-          description: "최근 5분간 대기 인원이 증가했지만 입장 허용 수는 0입니다. 스케줄러 ERROR 로그와 Redis 상태를 확인하세요."
+          summary: "대기열이 늘어나는데 입장이 0명 ({{ $labels.application }})"
+          description: "최근 5분간 대기 인원이 증가했지만 모든 서버의 입장 허용 수를 합쳐도 0입니다. 스케줄러 ERROR 로그와 Redis 상태를 확인하세요."
 
       # 스케줄러가 30초 넘게 한 번도 성공하지 못함 (3초 주기 → 10틱 연속 실패/정지)
+      # 다른 서버가 먼저 입장시켜 차례가 아니었던 틱도 성공으로 기록하므로, 입장을 맡지 않은 서버에서는 울리지 않는다
       - alert: LineUpSchedulerLastSuccessStale
         expr: time() - lineup_scheduler_last_success_timestamp_seconds > 30
         for: 30s
@@ -29,8 +32,8 @@ groups:
           summary: "입장 스케줄러 마지막 성공이 30초 이상 지남 ({{ $labels.instance }})"
           description: "마지막 성공 후 {{ $value | humanizeDuration }} 경과. Redis 연결 실패 또는 스케줄러 정지를 의심하세요."
 
-      # 단일 스케줄러의 최대 입장 속도는 분당 100명(3초마다 5명).
-      # 이보다 빠르면 여러 인스턴스가 각자 스케줄러를 돌리고 있는 것(중복 스케줄러)
+      # 최대 입장 속도는 서버 수와 상관없이 분당 100명(3초마다 5명, Redis 키 하나로 간격을 함께 지킨다).
+      # 이보다 빠르면 간격 제한이 깨진 것: 간격 제한이 없는 예전 버전이 섞여 떠 있거나, 서버들이 서로 다른 Redis를 본다
       - alert: LineUpAdmissionRateTooHigh
         expr: sum by (job, application) (rate(lineup_queue_admitted_total[5m])) * 60 > 110
         for: 5m
@@ -38,7 +41,7 @@ groups:
           severity: warning
         annotations:
           summary: "입장 속도가 분당 {{ $value | printf \"%.0f\" }}명으로 설계치(100명)를 넘음"
-          description: "여러 인스턴스에서 입장 스케줄러가 동시에 돌고 있을 수 있습니다. 인스턴스 수와 분산 락/리더 선출 여부를 확인하세요."
+          description: "서버들이 입장 간격을 함께 지키지 못하고 있습니다. 모든 서버의 버전과 REDIS_HOST가 같은지, queue:ticket:admit:next 키가 지워지고 있지 않은지 확인하세요."
 
   - name: lineup-http
     rules:

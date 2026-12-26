@@ -30,6 +30,11 @@ public class QueueService {
     static final String ALLOW_KEY_PREFIX = "queue:ticket:allow:";
     static final Duration ENTRY_TTL = Duration.ofMinutes(5);
     static final long ADMIT_BATCH_SIZE = 5;
+    static final long ADMIT_INTERVAL_MS = 3000;
+    // 틱이 스케줄러 사정으로 조금 일찍 와도 한 주기를 통째로 거르지 않게 봐주는 시간
+    static final long ADMIT_TOLERANCE_MS = 300;
+    // 입장 간격 게이트: 다음 배치를 들여보낼 예정 시각(Redis 시계, epoch ms). 모든 서버가 함께 본다
+    static final String ADMIT_GATE_KEY = "queue:ticket:admit:next";
 
     // 1. 대기열 등록
     // 대기열 ID는 추측할 수 없는 무작위 UUID(SecureRandom 기반 v4)로 서버가 발급한다
@@ -108,7 +113,8 @@ public class QueueService {
     }
 
     // 4. 스케줄러: 3초마다 대기열 상위 5명을 입장 허용(토큰 발급 + 5분 TTL 입장 허용 키 저장)
-    @Scheduled(fixedRate = 3000)
+    // 서버마다 돌지만, 입장 간격은 Redis의 ADMIT_GATE_KEY로 함께 지켜서 몇 대를 띄워도 3초에 5명이다
+    @Scheduled(fixedRate = ADMIT_INTERVAL_MS)
     public void allowUsers() {
         // 스케줄러 스레드를 막지 않도록 구독만 하고 바로 반환한다
         admitUsers().subscribe(
@@ -125,15 +131,18 @@ public class QueueService {
     // 꺼내기 · 토큰 키 · 입장 허용 키 저장을 한 스크립트(QueueLuaScripts.ADMIT)로 해서, 중간에 실패해도
     // "대기열에서는 빠졌는데 입장 허용은 없는" 사용자가 생기지 않는다
     // 오류 없이 끝났을 때만 마지막 성공 시각을 갱신한다
+    // 다른 서버가 먼저 처리해 게이트에 막힌 틱도 Redis까지 다녀온 정상 틱이라 성공으로 친다
     Mono<Long> admitUsers() {
         List<String> args = new ArrayList<>();
         args.add(ALLOW_KEY_PREFIX);
         args.add(TOKEN_KEY_PREFIX);
         args.add(String.valueOf(ENTRY_TTL.toMillis()));
+        args.add(String.valueOf(ADMIT_INTERVAL_MS));
+        args.add(String.valueOf(ADMIT_TOLERANCE_MS));
         for (int i = 0; i < ADMIT_BATCH_SIZE; i++) {
             args.add(UUID.randomUUID().toString()); // 꺼낸 인원만큼만 쓰인다
         }
-        return redisTemplate.execute(QueueLuaScripts.ADMIT, List.of(WAIT_KEY), args)
+        return redisTemplate.execute(QueueLuaScripts.ADMIT, List.of(WAIT_KEY, ADMIT_GATE_KEY), args)
                 .next()
                 .defaultIfEmpty(0L)
                 .doOnNext(admitted -> {
@@ -150,11 +159,12 @@ public class QueueService {
                     } else {
                         log.atDebug()
                                 .addKeyValue("event", "queue.admit")
-                                .addKeyValue("outcome", "empty")
+                                .addKeyValue("outcome", admitted == QueueLuaScripts.ADMIT_GATED ? "gated" : "empty")
                                 .addKeyValue("admitted", 0L)
                                 .log("[스케줄러] 입장 허용 0명");
                     }
-                });
+                })
+                .map(admitted -> Math.max(admitted, 0L));
     }
 
     // 5. 대기 인원 측정: 5초마다 ZCARD 값을 게이지에 반영
