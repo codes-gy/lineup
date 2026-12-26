@@ -2,6 +2,7 @@ package com.api.tqt.ws.error;
 
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -24,16 +25,14 @@ public class GlobalExceptionHandler  {
                 // 브라우저 요청이면 /error/404.html로 이동
                 return redirect("/error/404.html");
             }
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("error", "요청하신 리소스를 찾을 수 없습니다."));
+            return json(HttpStatus.NOT_FOUND, "요청하신 리소스를 찾을 수 없습니다.");
         }
         if (e.getStatusCode().is4xxClientError()) {
             // 필수 파라미터 누락(400) · 허용되지 않은 메서드(405) 같은 클라이언트 오류는 그 상태 코드 그대로 돌려준다
             // 500으로 바꾸면 5xx 지표 · 알림이 클라이언트 실수로 울리고, 서버 로그에 스택 트레이스가 쌓인다
             log.debug("[오류] 클라이언트 요청 오류 {} - {} {}", e.getStatusCode().value(),
                     exchange.getRequest().getMethod(), exchange.getRequest().getPath());
-            return ResponseEntity.status(e.getStatusCode())
-                    .body(Map.of("error", "잘못된 요청입니다."));
+            return json(e.getStatusCode(), "잘못된 요청입니다.");
         }
         return handleException(e, exchange);
     }
@@ -53,14 +52,25 @@ public class GlobalExceptionHandler  {
         }
 
         // REST API(JSON) 요청이면 고정 문구를 JSON으로 반환
-        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(Map.of("error", "서버 내부 오류가 발생했습니다."));
+        return json(HttpStatus.INTERNAL_SERVER_ERROR, "서버 내부 오류가 발생했습니다.");
     }
 
+    // 오류 화면으로 보낼 요청인지. /api/**는 Accept와 상관없이 아니다
+    // 브라우저 fetch의 기본 Accept(*/*)도 HTML과 호환돼서, 가려내지 않으면 API 오류가 303과 오류 화면 HTML로 바뀐다
     private boolean isHtmlRequest(ServerWebExchange exchange) {
+        if (exchange.getRequest().getURI().getPath().startsWith("/api/")) {
+            return false;
+        }
         List<MediaType> acceptHeaders = exchange.getRequest().getHeaders().getAccept();
         return acceptHeaders.stream()
                 .anyMatch(mediaType -> mediaType.isCompatibleWith(MediaType.TEXT_HTML));
+    }
+
+    // Content-Type을 정해 두어 Accept가 text/html뿐인 요청에도 JSON으로 답한다
+    private ResponseEntity<Map<String, String>> json(HttpStatusCode status, String message) {
+        return ResponseEntity.status(status)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("error", message));
     }
 
     private ResponseEntity<Void> redirect(String location) {

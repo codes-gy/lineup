@@ -29,6 +29,7 @@
                 </div>
             </div>
             <p class="ahead" aria-live="polite">내 앞에 <strong id="rank-num">-</strong> 명</p>
+            <p class="notice" id="notice" role="status" hidden></p>
         </section>
 
         <section class="sheet">
@@ -78,32 +79,74 @@
     const BATCH_SIZE = 5;
     const BATCH_INTERVAL_SEC = 3;
     const RING_LENGTH = 2 * Math.PI * 108;
+    // Redis가 끊기면 서버 응답이 1분까지 늦어질 수 있어서 이만큼만 기다린다. 끊은 요청은 서버에서도 취소된다
+    const REQUEST_TIMEOUT_MS = 10000;
+    const RETRY_FIRST_SEC = 2;
+    const RETRY_MAX_SEC = 30;
 
     // 대기열 ID는 서버가 등록 응답으로 발급한다
     // 새로고침해도 순번을 잃지 않도록 이 탭(sessionStorage)에 보관했다가 등록할 때 같이 보낸다
     const ID_KEY = 'lineup.queueId';
     let userId = null;
     let timer = null;
+    let checking = false;
+    let retryTimer = null;
+    let retryCount = 0;
     let initialRank = null;
 
     // 1. 진입 시 바로 등록 (보관한 ID가 아직 대기 중이면 서버가 같은 순번을 돌려준다)
     const savedId = readSavedId();
     const registerUrl = savedId ? `/api/register?userId=${encodeURIComponent(savedId)}` : '/api/register';
-    fetch(registerUrl, { method: 'POST' })
-        .then(res => res.json())
-        .then(data => {
+    register();
+
+    function register() {
+        retryTimer = null;
+        if (retryCount > 0) notice('대기열에 다시 등록하고 있어요.');
+        request(registerUrl, { method: 'POST' }).then(data => {
+            notice(null);
             userId = data.userId;
             saveId(userId);
             document.getElementById('registered-at').innerText = formatClock(new Date());
-            handle(data);
             // 1초마다 순번 조회 (Polling)
             timer = setInterval(checkStatus, 1000);
+            handle(data);
+        }, () => {
+            const seconds = retryDelaySeconds(retryCount++);
+            notice(`접속이 원활하지 않아 아직 대기열에 등록하지 못했어요. ${seconds}초 뒤에 다시 시도할게요.`);
+            retryTimer = setTimeout(register, seconds * 1000);
         });
+    }
+
+    // 2초부터 두 배씩(최대 30초) 늘리고, 여러 사람이 한꺼번에 다시 몰리지 않게 조금씩 흩는다
+    function retryDelaySeconds(count) {
+        const base = Math.min(RETRY_MAX_SEC, RETRY_FIRST_SEC * 2 ** count);
+        return Math.ceil(base * (0.75 + Math.random() * 0.25));
+    }
 
     function checkStatus() {
-        fetch(`/api/status?userId=${userId}`)
-            .then(res => res.json())
-            .then(handle);
+        if (checking) return; // 앞 조회가 늦어지는 동안 요청을 쌓지 않는다
+        checking = true;
+        request(`/api/status?userId=${userId}`)
+            .then(data => {
+                notice(null);
+                handle(data);
+            }, () => notice('순번을 확인하지 못하고 있어요. 이 화면을 열어 두면 계속 다시 확인할게요.'))
+            .finally(() => { checking = false; });
+    }
+
+    // 오류 응답도 JSON({"error": ...})이라, 상태 코드를 보지 않으면 순번 0으로 잘못 그린다
+    function request(url, options = {}) {
+        return fetch(url, { ...options, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })
+            .then(res => {
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                return res.json();
+            });
+    }
+
+    function notice(message) {
+        const element = document.getElementById('notice');
+        element.innerText = message ?? '';
+        element.hidden = !message;
     }
 
     function handle(data) {
@@ -173,13 +216,19 @@
     }
 
     function leave() {
-        if (!userId) return;
-        fetch(`/api/leave?userId=${userId}`, { method: 'POST' })
+        if (!userId) {
+            // 다시 등록하기를 기다리는 중이면 그만둔다. 새로고침 전에 받은 ID가 있으면 지우지 않아 다시 줄 설 때 이어진다
+            if (retryTimer === null) return;
+            clearTimeout(retryTimer);
+            show('cancelled');
+            return;
+        }
+        request(`/api/leave?userId=${userId}`, { method: 'POST' })
             .then(() => {
                 clearInterval(timer);
                 saveId(null);
                 show('cancelled');
-            });
+            }, () => notice('대기 취소를 처리하지 못했어요. 잠시 뒤에 다시 눌러 주세요.'));
     }
 
     function readSavedId() {

@@ -8,7 +8,9 @@ import com.api.tqt.ws.service.QueueService;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.ReactiveRedisTemplate;
+import org.springframework.http.MediaType;
 import org.springframework.test.web.reactive.server.WebTestClient;
 import reactor.core.publisher.Flux;
 
@@ -126,6 +128,32 @@ class QueueControllerTest {
         client.post().uri("/api/leave")
                 .exchange()
                 .expectStatus().isBadRequest();
+    }
+
+    @Test
+    void Redis_오류면_Accept가_무엇이든_500과_JSON을_준다() {
+        when(redisTemplate.execute(eq(QueueLuaScripts.REGISTER), anyList(), anyList()))
+                .thenReturn(Flux.error(new RedisConnectionFailureException("redis-internal.local:6379")));
+
+        for (String accept : List.of("*/*", "text/html,*/*;q=0.8", "application/json")) {
+            client.post().uri("/api/register").header("Accept", accept)
+                    .exchange()
+                    .expectStatus().isEqualTo(500)
+                    .expectHeader().contentType(MediaType.APPLICATION_JSON)
+                    .expectBody().jsonPath("$.error").isEqualTo("서버 내부 오류가 발생했습니다.");
+        }
+    }
+
+    @Test
+    void 클라이언트_오류도_Accept가_HTML이어도_원래_상태와_JSON을_준다() {
+        client.get().uri("/api/status").header("Accept", "text/html")
+                .exchange()
+                .expectStatus().isBadRequest()
+                .expectHeader().contentType(MediaType.APPLICATION_JSON);
+        client.get().uri("/api/leave").header("Accept", "text/html")
+                .exchange()
+                .expectStatus().isEqualTo(405)
+                .expectHeader().contentType(MediaType.APPLICATION_JSON);
     }
 
     private void statusOf(String userId, List<String> result) {
