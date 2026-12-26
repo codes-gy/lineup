@@ -61,7 +61,7 @@ groups:
           description: "5분 동안 p95가 200ms를 넘었습니다. Redis 명령 지연(lettuce_seconds)과 함께 확인하세요."
 
       # 진입 토큰 거절(401: 토큰 없음, 403: 만료/위조)이 급증 → 우회 접근 시도 또는 토큰 만료(TTL 5분) 문제
-      # 필터는 303 리다이렉트로 응답하므로 http_server_requests의 status로는 보이지 않는다
+      # 거절은 303 리다이렉트로 응답하므로 http_server_requests의 status로는 보이지 않는다
       - alert: LineUpEntryRejectionSpike
         expr: sum by (job, application, reason, status) (rate(lineup_entry_rejected_total[5m])) * 60 > 60
         for: 5m

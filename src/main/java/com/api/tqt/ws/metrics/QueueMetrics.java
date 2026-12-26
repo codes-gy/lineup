@@ -61,7 +61,7 @@ public class QueueMetrics {
 
     private static Counter rejectionCounter(MeterRegistry registry, String reason, String status) {
         return Counter.builder(ENTRY_REJECTED)
-                .description("진입 토큰 검증 필터에서 거절된 요청 수")
+                .description("진입 토큰 검증에서 거절된 요청 수")
                 .tag("reason", reason)
                 .tag("status", status)
                 .register(registry);
