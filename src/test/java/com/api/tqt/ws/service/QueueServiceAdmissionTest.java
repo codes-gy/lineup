@@ -18,6 +18,9 @@ import java.util.List;
 import java.util.UUID;
 
 import static com.api.tqt.ws.service.QueueService.ADMIT_BATCH_SIZE;
+import static com.api.tqt.ws.service.QueueService.ADMIT_GATE_KEY;
+import static com.api.tqt.ws.service.QueueService.ADMIT_INTERVAL_MS;
+import static com.api.tqt.ws.service.QueueService.ADMIT_TOLERANCE_MS;
 import static com.api.tqt.ws.service.QueueService.WAIT_KEY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -69,11 +72,12 @@ class QueueServiceAdmissionTest {
         ArgumentCaptor<List<String>> keys = ArgumentCaptor.forClass(List.class);
         ArgumentCaptor<List<String>> args = ArgumentCaptor.forClass(List.class);
         verify(redisTemplate).execute(eq(QueueLuaScripts.ADMIT), keys.capture(), args.capture());
-        assertThat(keys.getValue()).containsExactly(WAIT_KEY);
+        assertThat(keys.getValue()).containsExactly(WAIT_KEY, ADMIT_GATE_KEY);
         List<String> argv = args.getValue();
-        assertThat(argv.subList(0, 3)).containsExactly(ALLOW_PREFIX, "token:", String.valueOf(Duration.ofMinutes(5).toMillis()));
+        assertThat(argv.subList(0, 5)).containsExactly(ALLOW_PREFIX, "token:", String.valueOf(Duration.ofMinutes(5).toMillis()),
+                String.valueOf(ADMIT_INTERVAL_MS), String.valueOf(ADMIT_TOLERANCE_MS));
         // 토큰 후보: 한 틱 최대 인원만큼, 모두 서로 다른 UUID v4
-        List<String> tokens = argv.subList(3, argv.size());
+        List<String> tokens = argv.subList(5, argv.size());
         assertThat(tokens).hasSize((int) ADMIT_BATCH_SIZE).doesNotHaveDuplicates();
         tokens.forEach(token -> assertThat(UUID.fromString(token).version()).isEqualTo(4));
         // 따로 보내는 명령(ZPOPMIN, SET, SADD)이 없어야 중간에 실패해도 반쯤 처리된 사용자가 생기지 않는다
@@ -91,7 +95,7 @@ class QueueServiceAdmissionTest {
 
         ArgumentCaptor<List<String>> args = ArgumentCaptor.forClass(List.class);
         verify(redisTemplate, org.mockito.Mockito.times(2)).execute(eq(QueueLuaScripts.ADMIT), anyList(), args.capture());
-        assertThat(args.getAllValues().get(0).get(3)).isNotEqualTo(args.getAllValues().get(1).get(3));
+        assertThat(args.getAllValues().get(0).get(5)).isNotEqualTo(args.getAllValues().get(1).get(5));
     }
 
     @Test

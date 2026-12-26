@@ -22,6 +22,8 @@ import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
 import static com.api.tqt.ws.service.QueueService.ADMIT_BATCH_SIZE;
+import static com.api.tqt.ws.service.QueueService.ADMIT_GATE_KEY;
+import static com.api.tqt.ws.service.QueueService.ADMIT_INTERVAL_MS;
 import static com.api.tqt.ws.service.QueueService.WAIT_KEY;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -204,7 +206,8 @@ class QueueServiceRedisIntegrationTest {
 
         // 입장 처리(5명씩)를 계속 돌리면서 동시에 모두 이탈시킨다
         Mono<Void> admitting = Flux.range(0, users / (int) ADMIT_BATCH_SIZE + 5)
-                .concatMap(i -> queueService.admitUsers())
+                // 입장 간격 게이트에 막히면 경합이 한 번만 일어나므로 틱마다 게이트를 지운다
+                .concatMap(i -> redisTemplate.delete(ADMIT_GATE_KEY).then(queueService.admitUsers()))
                 .then()
                 .subscribeOn(Schedulers.parallel());
         Mono<Void> leaving = Flux.fromIterable(ids)
@@ -218,6 +221,78 @@ class QueueServiceRedisIntegrationTest {
         }
         assertThat(redisTemplate.keys("token:*").collectList().block()).isEmpty();
         assertThat(redisTemplate.opsForZSet().size(WAIT_KEY).block()).isZero();
+    }
+
+    @Test
+    void 서버_두_대가_같은_주기에_틱을_돌려도_5명만_입장한다() {
+        registerMany(12);
+        QueueService serverB = anotherServer();
+
+        long admitted = queueService.admitUsers().block() + serverB.admitUsers().block();
+
+        assertThat(admitted).isEqualTo(ADMIT_BATCH_SIZE);
+        assertThat(redisTemplate.opsForZSet().size(WAIT_KEY).block()).isEqualTo(12 - ADMIT_BATCH_SIZE);
+    }
+
+    @Test
+    void 서버_여덟_대가_동시에_틱을_돌려도_5명만_입장한다() {
+        registerMany(50);
+
+        Long admitted = Flux.range(0, 8)
+                .map(i -> anotherServer())
+                .flatMap(server -> server.admitUsers().subscribeOn(Schedulers.parallel()), 8)
+                .reduce(0L, Long::sum)
+                .block(Duration.ofSeconds(10));
+
+        assertThat(admitted).isEqualTo(ADMIT_BATCH_SIZE);
+    }
+
+    @Test
+    void 서버들의_틱_시각이_어긋나_있어도_오래_돌리면_3초에_5명을_넘지_않는다() {
+        // 100ms마다 번갈아 틱을 돌린다(서버 30대가 0.1초씩 어긋난 것과 같다)
+        // 허용 오차(0.3초) 덕에 첫 간격만 짧아질 수 있고, 그 뒤로는 3초 간격이 쌓여 8.3초 동안 최대 3번이다
+        registerMany(60);
+        QueueService serverB = anotherServer();
+
+        Long admitted = Flux.interval(Duration.ZERO, Duration.ofMillis(100))
+                .take(Duration.ofMillis(8_300))
+                .concatMap(i -> i % 2 == 0 ? queueService.admitUsers() : serverB.admitUsers())
+                .reduce(0L, Long::sum)
+                .block(Duration.ofSeconds(20));
+
+        assertThat(admitted).isEqualTo(3 * ADMIT_BATCH_SIZE);
+    }
+
+    @Test
+    void 입장시키던_서버가_죽어도_다음_주기에_다른_서버가_이어서_입장시킨다() throws InterruptedException {
+        registerMany(12);
+        QueueService serverB = anotherServer();
+
+        assertThat(queueService.admitUsers().block()).isEqualTo(ADMIT_BATCH_SIZE);
+        // 여기서 서버 A가 죽었다고 보고 더는 부르지 않는다. 게이트를 풀어 주는 사람도 없다
+        assertThat(serverB.admitUsers().block()).isZero();
+        Thread.sleep(ADMIT_INTERVAL_MS);
+
+        assertThat(serverB.admitUsers().block()).isEqualTo(ADMIT_BATCH_SIZE);
+    }
+
+    @Test
+    void 아무도_입장하지_않은_틱은_차례를_쓰지_않아_새로_온_사람이_다음_틱에_바로_입장한다() {
+        assertThat(queueService.admitUsers().block()).isZero();
+        register();
+
+        assertThat(anotherServer().admitUsers().block()).isEqualTo(1L);
+    }
+
+    // 같은 Redis에 붙은 다른 서버
+    private static QueueService anotherServer() {
+        return new QueueService(redisTemplate, new QueueMetrics(new SimpleMeterRegistry()));
+    }
+
+    private void registerMany(int users) {
+        for (int i = 0; i < users; i++) {
+            register();
+        }
     }
 
     private Long pexpiretime(String key) {
